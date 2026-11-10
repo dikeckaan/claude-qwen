@@ -18,12 +18,13 @@
 #   QWEN_KEEP=1                keep the server running after the session ends
 #   QWEN_BACKEND=<n|name>      skip the backend menu (local or a provider name)
 #   QWEN_REMOTE_MODEL=<id>     skip the remote model menu
+#   QWEN_BYPASS=0|1            skip the "skip permission prompts?" question (1 = --dangerously-skip-permissions)
 #   QWEN_VISION=0              don't load <model>.mmproj.gguf (saves ~1 GB; no image input)
 #   QWEN_GPU_MB=<MB>           iogpu.wired_limit_mb while the server runs (default: 7/8 of RAM)
 #   QWEN_PORT=8088             QWEN_EXTRA="..." extra llama-server arguments
 set -u
 
-VERSION="0.2.0"
+VERSION="0.2.1"
 DIR="${0:A:h}"   # real location of this script (symlinks resolved)
 # Data dir: the checkout itself in a git clone (if models/ is next to it), ~/.claude-qwen for brew installs
 if [[ -n "${CLAUDE_QWEN_HOME:-}" ]]; then DATA="$CLAUDE_QWEN_HOME"
@@ -155,6 +156,23 @@ choose_backend() {
   echo "Unknown backend: $pick" >&2; exit 1
 }
 
+ask_bypass() {  # ask_bypass [claude args...] -> sets BYPASS_ARGS
+  BYPASS_ARGS=()
+  local a ans="${QWEN_BYPASS:-}"
+  # Don't ask if the caller already chose a permission mode, or for non-interactive -p runs.
+  for a in "$@"; do
+    case "$a" in --dangerously-skip-permissions|--permission-mode*|-p|--print) return ;; esac
+  done
+  if [[ -z "$ans" ]]; then
+    [[ -t 0 ]] || return
+    read "ans?Skip all permission prompts this session (--dangerously-skip-permissions)? [y/N]: "
+  fi
+  if [[ "$ans" == (y|Y|yes|YES|1) ]]; then
+    BYPASS_ARGS=(--dangerously-skip-permissions)
+    echo "Permission prompts are off for this session."
+  fi
+}
+
 launch_remote() {  # launch_remote <name> <base-url> <keyspec> [claude args...]
   local name="$1" base="${2%/}" keyspec="$3"; shift 3
   local key; key="$(read_key "$keyspec")" || exit 1
@@ -187,6 +205,7 @@ for m in ms:
   else
     model="$pick"
   fi
+  ask_bypass "$@"
   echo "Starting Claude Code on $name / $model"
   # Gateway model discovery registers the provider's /v1/models in the /model picker for this session only.
   ANTHROPIC_BASE_URL="$base" \
@@ -199,7 +218,7 @@ for m in ms:
   CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY=1 \
   CLAUDE_CODE_MAX_CONTEXT_TOKENS="${QWEN_REMOTE_CTX:-1000000}" \
   CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1 \
-    exec claude "$@"
+    exec claude "${BYPASS_ARGS[@]}" "$@"
 }
 
 # --- Models ----------------------------------------------------------------
@@ -343,6 +362,7 @@ if [[ "$BACKEND" != local ]]; then
 fi
 
 choose_model
+ask_bypass "$@"
 start_server
 
 # Session tracking: stop the server when the last session exits (frees RAM, restores the GPU limit).
@@ -366,4 +386,4 @@ CLAUDE_CODE_SUBAGENT_MODEL="$ALIAS" \
 CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1 \
 API_TIMEOUT_MS=3000000 \
 CLAUDE_CODE_AUTO_COMPACT_WINDOW=100000 \
-  claude "$@"
+  claude "${BYPASS_ARGS[@]}" "$@"

@@ -9,6 +9,7 @@ A single-file launcher that runs [Claude Code](https://code.claude.com) against 
 - **Model downloader:** `claude-qwen download <hf-repo>` lists the repo's GGUF files with their sizes and whether they fit in your RAM. Interrupted downloads resume where they stopped.
 - **Image input:** if `<model>.mmproj.gguf` (the model's vision projector, ~1 GB) sits next to the model, it is loaded automatically so Claude Code can send screenshots and images. The downloader offers it after downloading a model.
 - **Remote providers:** besides local models, the startup menu can offer any Anthropic-compatible API (for example [refuseless](https://refuseless.com)). It fetches the provider's model list, lets you pick one, and registers all of them in Claude Code's `/model` picker for that session only.
+- **Permission prompt toggle:** at startup it asks whether to skip Claude Code's permission prompts (`--dangerously-skip-permissions`) for that session. The default is no.
 - **Auto shutdown:** when the last session closes, the server stops and frees its RAM.
 - **Template fix:** Qwen3.8's stock chat template fails with `System message must be at the beginning` on the system messages Claude Code sends mid-conversation. `chat_template.jinja` is a patched version that accepts them.
 - **Optional GPU memory tuning:** raises macOS's GPU wired-memory limit (`iogpu.wired_limit_mb`) while the server runs and restores the default when it stops. If the limit is high enough, MTP speculative decoding turns on automatically (~60% faster generation).
@@ -68,6 +69,7 @@ claude-qwen providers           # show configured remote providers
 | `QWEN_EFFORT` | `medium` | Reasoning effort: `xhigh`, `medium`, `low`, `none` |
 | `QWEN_MTP` | `auto` | Speculative decoding with the model's built-in MTP head. `auto`: on when the GPU limit allows. `0`/`1`: force off/on |
 | `QWEN_KEEP` | `0` | `1`: keep the server running after the session closes |
+| `QWEN_BYPASS` | (ask) | `1`: start with `--dangerously-skip-permissions` without asking. `0`: don't ask, keep prompts. Not asked for `-p` runs or when you pass a permission flag yourself |
 | `QWEN_VISION` | `1` | `0`: don't load the vision projector (saves ~1 GB, no image input) |
 | `QWEN_GPU_MB` | RAM × 7/8 | GPU wired-memory limit to use while the server runs |
 | `QWEN_EXTRA` | | Extra `llama-server` arguments |
