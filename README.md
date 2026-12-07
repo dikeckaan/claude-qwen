@@ -9,6 +9,8 @@ A single-file launcher that runs [Claude Code](https://code.claude.com) against 
 - **Model downloader:** `claude-qwen download <hf-repo>` lists the repo's GGUF files with their sizes and whether they fit in your RAM. Interrupted downloads resume where they stopped.
 - **Image input:** if `<model>.mmproj.gguf` (the model's vision projector, ~1 GB) sits next to the model, it is loaded automatically so Claude Code can send screenshots and images. The downloader offers it after downloading a model.
 - **Remote providers:** besides local models, the startup menu can offer any Anthropic-compatible API (for example [refuseless](https://refuseless.com)). It fetches the provider's model list, lets you pick one, and registers all of them in Claude Code's `/model` picker for that session only.
+- **EVREN LLM API built in:** the startup menu always offers [EVREN](https://evren.ssyz.org.tr/llm/models) (GLM-5.3, DeepSeek V4.1 Flash, Qwen3.8 Flash Next and more on Turkish H200s). If no key is saved it asks for your `evren_llm_...` key once (hidden input, checked against the API, saved with mode 600), and walks you through the one-time terms-of-use acceptance. See [EVREN](#evren-llm-api).
+- **Startup memory options:** before the server starts it asks whether to load the vision projector and which context size to use (100K / 64K / 32K), so you can save RAM per session.
 - **Permission prompt toggle:** at startup it asks whether to skip Claude Code's permission prompts (`--dangerously-skip-permissions`) for that session. The default is no.
 - **Auto shutdown:** when the last session closes, the server stops and frees its RAM.
 - **Template fix:** Qwen3.8's stock chat template fails with `System message must be at the beginning` on the system messages Claude Code sends mid-conversation. `chat_template.jinja` is a patched version that accepts them.
@@ -65,17 +67,20 @@ claude-qwen providers           # show configured remote providers
 | Variable | Default | Description |
 |---|---|---|
 | `QWEN_MODEL` | (menu) | Skip the menu: a number or a file name |
-| `QWEN_CTX` | `102400` | Context size. Claude Code needs at least 100K for auto-compaction |
+| `QWEN_CTX` | (ask) | Context size in tokens. Asked at startup (100K / 64K / 32K) when the server isn't running yet. Below 100K, Claude Code (which won't accept a compaction window under 100K) is set to compact by percentage so it stays inside the server's context |
 | `QWEN_EFFORT` | `medium` | Reasoning effort: `xhigh`, `medium`, `low`, `none` |
 | `QWEN_MTP` | `auto` | Speculative decoding with the model's built-in MTP head. `auto`: on when the GPU limit allows. `0`/`1`: force off/on |
 | `QWEN_KEEP` | `0` | `1`: keep the server running after the session closes |
 | `QWEN_BYPASS` | (ask) | `1`: start with `--dangerously-skip-permissions` without asking. `0`: don't ask, keep prompts. Not asked for `-p` runs or when you pass a permission flag yourself |
-| `QWEN_VISION` | `1` | `0`: don't load the vision projector (saves ~1 GB, no image input) |
+| `QWEN_VISION` | (ask) | `0`: don't load the vision projector (saves ~1 GB, no image input). `1`: load it without asking |
 | `QWEN_GPU_MB` | RAM × 7/8 | GPU wired-memory limit to use while the server runs |
 | `QWEN_EXTRA` | | Extra `llama-server` arguments |
 | `QWEN_BACKEND` | (menu) | Skip the backend menu: `local`, a provider name, or a number |
-| `QWEN_REMOTE_MODEL` | (menu) | Skip the remote model menu: a model ID |
-| `QWEN_REMOTE_CTX` | `1000000` | Context window Claude Code assumes for remote models |
+| `QWEN_REMOTE_MODEL` | (menu) | Skip the remote model menu: a model ID. The menu defaults to the model you picked last time on that provider |
+| `QWEN_REMOTE_SMALL_MODEL` | (main model) | Model for Claude Code's background jobs (titles, summaries). On EVREN defaults to `qwen3.8-flash-next` |
+| `QWEN_REMOTE_CTX` | (model card) | Context window Claude Code assumes for remote models. Default: the model's `context_length` from `/v1/models/<id>`, else 1M |
+| `EVREN_API_KEY` | (ask) | EVREN LLM API key. If unset, asked once and saved to `~/.config/claude-qwen/evren.key` |
+| `QWEN_NO_EVREN` | `0` | `1`: hide the built-in EVREN backend |
 | `CLAUDE_QWEN_HOME` | `~/.claude-qwen` | Data directory for models, logs and sessions (a git clone uses its own directory) |
 
 ### GPU memory limit (optional)
@@ -87,10 +92,13 @@ By default macOS gives the GPU about 75% of RAM. On a 24 GB Mac that is not enou
 Add Anthropic-compatible providers (anything that serves `/v1/messages` and `/v1/models`) to `~/.config/claude-qwen/providers.conf`:
 
 ```
-# <name>      <base-url>                    <key: env:VAR or file:/path>
+# <name>      <base-url>                    <key: env:VAR, file:/path or ask:file; alternatives joined with |>
 refuseless    https://api.refuseless.com    env:REFUSELESS_API_KEY
 other         https://api.example.com       file:/Volumes/MyDrive/other-key.txt
+third         https://api.example.org       env:THIRD_KEY|ask:third.key
 ```
+
+`ask:<file>` asks for the key the first time (hidden input), checks it against `/v1/models` and saves it with mode 600 (a relative path lives next to `providers.conf`). If the provider later rejects the saved key with 401, you're asked for a new one.
 
 When the file has at least one provider, `claude-qwen` asks first:
 
@@ -105,6 +113,21 @@ For a provider, it lists the models from `/v1/models` with context size, price a
 The key is read when you launch and passed only to that Claude Code process. A `file:` key lets you keep it on an external drive; if the drive isn't mounted you get a clear error.
 
 Skip the menus with `QWEN_BACKEND=refuseless QWEN_REMOTE_MODEL=glm-5.3-flash-abliterated claude-qwen`. `claude-qwen providers` shows what is configured.
+
+## EVREN LLM API
+
+[EVREN](https://evren.ssyz.org.tr/llm/models) serves an Anthropic-compatible `/v1/messages` at `https://evren-llmapi.ssyz.org.tr`, so it is built in as the `evren` backend (no config needed):
+
+```bash
+claude-qwen                         # pick "evren" in the backend menu
+QWEN_BACKEND=evren claude-qwen      # or skip the menu
+```
+
+1. **Key:** create one at <https://evren.ssyz.org.tr/api-keys> (it starts with `evren_llm_`; `evren_plt_` keys don't work on the LLM API). On first launch claude-qwen asks for it, verifies it and saves it to `~/.config/claude-qwen/evren.key`. `EVREN_API_KEY` takes precedence; delete the file to be asked again.
+2. **Terms:** EVREN requires accepting its terms of use once per account. If they're not accepted yet, claude-qwen shows them and asks you to accept (`/v1/terms/accept`). `-p` runs don't ask; they stop with a message instead.
+3. **Models:** only chat models are listed (OCR, embedding, TTS and similar models are hidden), with prices in CR per million tokens and a note when peak pricing (weekdays 09:00–18:00, ×2) is active. `auto` lets the gateway route each request. The context window comes from the model's card, and background jobs use `qwen3.8-flash-next`.
+
+To override the built-in entry (different key spec, for example), add an `evren` line to `providers.conf`.
 
 ## Performance (Apple M6, 24 GB, 100K context)
 

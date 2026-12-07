@@ -8,23 +8,26 @@
 #   claude-qwen start | stop | restart  manage the server without opening Claude Code
 #   claude-qwen status | log            show status / follow the log
 #   claude-qwen version
-#   claude-qwen providers               show configured remote providers (~/.config/claude-qwen/providers.conf)
+#   claude-qwen providers               show remote providers (built-in EVREN + ~/.config/claude-qwen/providers.conf)
 #
 # Data (models, logs): the checkout dir in a git clone, otherwise ~/.claude-qwen (override: CLAUDE_QWEN_HOME)
 #
 # Environment variables:
-#   QWEN_MODEL=<n|file-name>   skip the menu          QWEN_CTX=102400   context size
+#   QWEN_MODEL=<n|file-name>   skip the menu          QWEN_CTX=<tokens> context size (asked at startup if unset)
 #   QWEN_EFFORT=medium         xhigh|medium|low|none  QWEN_MTP=auto|0|1 MTP speculative decoding
 #   QWEN_KEEP=1                keep the server running after the session ends
 #   QWEN_BACKEND=<n|name>      skip the backend menu (local or a provider name)
-#   QWEN_REMOTE_MODEL=<id>     skip the remote model menu
+#   QWEN_REMOTE_MODEL=<id>     skip the remote model menu (default: the one you picked last time)
+#   QWEN_REMOTE_SMALL_MODEL=<id>  model for background jobs (titles etc.; EVREN default: qwen3.8-flash-next)
+#   EVREN_API_KEY=evren_llm_...   EVREN LLM API key (otherwise asked once and saved to ~/.config/claude-qwen/evren.key)
+#   QWEN_NO_EVREN=1            hide the built-in EVREN backend
 #   QWEN_BYPASS=0|1            skip the "skip permission prompts?" question (1 = --dangerously-skip-permissions)
-#   QWEN_VISION=0              don't load <model>.mmproj.gguf (saves ~1 GB; no image input)
+#   QWEN_VISION=0|1            skip the vision question; 0 = don't load <model>.mmproj.gguf (saves ~1 GB; no image input)
 #   QWEN_GPU_MB=<MB>           iogpu.wired_limit_mb while the server runs (default: 7/8 of RAM)
 #   QWEN_PORT=8088             QWEN_EXTRA="..." extra llama-server arguments
 set -u
 
-VERSION="0.2.1"
+VERSION="0.3.0"
 DIR="${0:A:h}"   # real location of this script (symlinks resolved)
 # Data dir: the checkout itself in a git clone (if models/ is next to it), ~/.claude-qwen for brew installs
 if [[ -n "${CLAUDE_QWEN_HOME:-}" ]]; then DATA="$CLAUDE_QWEN_HOME"
@@ -111,26 +114,123 @@ start_server() {
 
 # --- Remote providers (Anthropic-compatible APIs) --------------------------
 # ~/.config/claude-qwen/providers.conf, one per line:   <name> <base-url> <key>
-#   <key> is env:VAR_NAME or file:/path/to/key.txt  (the key is read at launch, never copied)
+#   <key> is env:VAR_NAME, file:/path/to/key.txt, or ask:<file> (asked once, saved with mode 600;
+#   a relative <file> lives next to providers.conf). Join alternatives with |, e.g. env:MY_KEY|ask:my.key
+# Built-in: "evren" (EVREN LLM API) is always offered unless providers.conf defines its own "evren" line
+# or QWEN_NO_EVREN=1. Its key comes from EVREN_API_KEY, otherwise it is asked once and kept in evren.key.
 PROVIDERS_FILE="${CLAUDE_QWEN_PROVIDERS:-$HOME/.config/claude-qwen/providers.conf}"
+CONFIG_DIR="${PROVIDERS_FILE:h}"
+EVREN_URL="https://evren-llmapi.ssyz.org.tr"
+EVREN_KEYSPEC="env:EVREN_API_KEY|ask:evren.key"
 
 list_providers() {
-  [[ -f "$PROVIDERS_FILE" ]] || return 0
-  local name url key
-  while read -r name url key _; do
-    [[ -z "$name" || "$name" == \#* ]] && continue
-    echo "$name $url $key"
-  done < "$PROVIDERS_FILE"
+  local name url key evren=0
+  if [[ -f "$PROVIDERS_FILE" ]]; then
+    while read -r name url key _; do
+      [[ -z "$name" || "$name" == \#* ]] && continue
+      [[ "$name" == evren ]] && evren=1
+      echo "$name $url $key"
+    done < "$PROVIDERS_FILE"
+  fi
+  (( evren )) || [[ "${QWEN_NO_EVREN:-0}" == 1 ]] || echo "evren $EVREN_URL $EVREN_KEYSPEC"
 }
 
-read_key() {  # read_key env:VAR | file:/path
-  case "$1" in
-    env:*)  local v="${1#env:}"; print -r -- "${(P)v:-}" ;;
-    file:*) local f="${~1#file:}"
-            [[ -r "$f" ]] || { echo "Key file not readable: $f (is the drive mounted?)" >&2; return 1; }
-            tr -d '[:space:]' < "$f" ;;
-    *)      echo "Unknown key spec '$1' (use env:VAR or file:/path)" >&2; return 1 ;;
-  esac
+is_evren() { [[ "$1" == *evren-llmapi.ssyz.org.tr* ]]; }
+
+key_file() {  # key_file <ask-path> -> absolute path
+  local f="${~1}"
+  [[ "$f" == /* ]] || f="$CONFIG_DIR/$f"
+  print -r -- "$f"
+}
+
+# read_key <name> <base> <keyspec> -> REPLY=key, KEY_FILE=<file> when it came from an ask: file
+read_key() {
+  local name="$1" base="$2" spec alt v f
+  KEY_FILE=""
+  for alt in "${(@s:|:)3}"; do
+    case "$alt" in
+      env:*)  v="${alt#env:}"; [[ -n "${(P)v:-}" ]] && { REPLY="${(P)v}"; return 0 } ;;
+      file:*) f="${~alt#file:}"
+              [[ -r "$f" ]] || { echo "Key file not readable: $f (is the drive mounted?)" >&2; return 1; }
+              REPLY="$(tr -d '[:space:]' < "$f")"; [[ -n "$REPLY" ]] && return 0
+              echo "Key file is empty: $f" >&2; return 1 ;;
+      ask:*)  f="$(key_file "${alt#ask:}")"
+              if [[ -s "$f" ]]; then REPLY="$(tr -d '[:space:]' < "$f")"; KEY_FILE="$f"; return 0; fi
+              ask_key "$name" "$base" "$f"; return $? ;;
+      *)      echo "Unknown key spec '$alt' (use env:VAR, file:/path or ask:file)" >&2; return 1 ;;
+    esac
+  done
+  echo "No API key for $name ($3)" >&2; return 1
+}
+
+ask_key() {  # ask_key <name> <base> <file> -> asks for the key, saves it (mode 600), REPLY=key
+  local name="$1" base="$2" f="$3" k
+  [[ -t 0 || -r /dev/tty ]] || { echo "No API key for $name and no terminal to ask for one." >&2; return 1; }
+  {
+    echo "No API key saved for $name."
+    is_evren "$base" && echo "Create one at https://evren.ssyz.org.tr/api-keys (it starts with evren_llm_)."
+  } >&2
+  while true; do
+    read -rs "k?$name API key (hidden, empty to cancel): " </dev/tty; echo >&2
+    k="${k//[[:space:]]/}"
+    [[ -z "$k" ]] && { echo "Cancelled." >&2; return 1; }
+    if [[ "$k" == *[\"\\]* ]]; then echo "That doesn't look like an API key." >&2; continue; fi
+    if is_evren "$base" && [[ "$k" != evren_llm_* ]]; then
+      echo "EVREN LLM keys start with evren_llm_ (evren_plt_ keys don't work on this API)." >&2; continue
+    fi
+    api_get "$base" "$k" /v1/models
+    case "$API_CODE" in
+      2??) break ;;
+      401) echo "The API rejected this key (401). Try again." >&2 ;;
+      *)   echo "Could not verify the key (HTTP ${API_CODE:-no response}); saving it anyway." >&2; break ;;
+    esac
+  done
+  ( umask 077; mkdir -p "${f:h}"; print -r -- "$k" >"$f" ) && chmod 600 "$f" \
+    && echo "Saved to $f (delete it to be asked again)." >&2
+  REPLY="$k"; KEY_FILE="$f"
+}
+
+# api_get <base> <key> <path> / api_post <base> <key> <path> <json>
+#   -> body in API_BODY, HTTP status in API_CODE; returns 0 on 2xx. (Globals: call these outside $(...).)
+# The key goes to curl via stdin (-K -), not argv, so it never shows up in `ps`. printf is a zsh builtin.
+api_get() { api_call "$1" "$2" "$3"; }
+api_post() { api_call "$1" "$2" "$3" -X POST -H "Content-Type: application/json" --data-raw "$4"; }
+api_call() {
+  local base="$1" key="$2" p="$3" out; shift 3
+  out="$(printf 'header = "Authorization: Bearer %s"\n' "$key" | curl -s -m 30 -K - -w $'\n%{http_code}' "$@" "$base$p")"
+  API_CODE="${out##*$'\n'}"; API_BODY="${out%$'\n'*}"
+  [[ "$API_CODE" == 2<-> ]]
+}
+
+json_field() {  # json_field <python-expr over d> <json>   e.g. json_field 'd["accepted"]' "$body"
+  python3 -c 'import json,sys
+try: d=json.loads(sys.argv[2]); v=eval(sys.argv[1])
+except Exception: sys.exit(1)
+print("" if v is None else v)' "$1" "$2" 2>/dev/null
+}
+
+# EVREN asks every account to accept its terms of use once (otherwise: 403 terms_not_accepted).
+evren_terms() {  # evren_terms <base> <key> [interactive=1]
+  local base="$1" key="$2" st ver acc ans
+  api_get "$base" "$key" /v1/terms/status && st="$API_BODY" || { echo "Could not check EVREN terms status (HTTP $API_CODE)." >&2; return 0; }
+  acc="$(json_field 'd.get("accepted")' "$st")"; ver="$(json_field 'd.get("current_version")' "$st")"
+  [[ "$acc" == True ]] && return 0
+  [[ "$ver" == <-> ]] || { echo "Unexpected terms status from EVREN: $st" >&2; return 1; }
+  if [[ "${3:-1}" != 1 ]]; then
+    echo "EVREN terms of use v$ver are not accepted yet. Run claude-qwen interactively once to accept them." >&2; return 1
+  fi
+  echo "EVREN requires you to accept its LLM terms of use (v$ver) once before the first call."
+  read "ans?Show the terms now? [Y/n]: " </dev/tty
+  if [[ "$ans" != (n|N|no|NO) ]]; then
+    api_get "$base" "$key" /v1/terms/text \
+      && json_field 'd["content"]' "$API_BODY" | ${=PAGER:-less} \
+      || echo "Could not fetch the terms text (HTTP $API_CODE); read them at https://evren.ssyz.org.tr" >&2
+  fi
+  read "ans?Accept the EVREN LLM terms of use v$ver? [y/N]: " </dev/tty
+  [[ "$ans" == (y|Y|yes|YES) ]] || { echo "Not accepted; EVREN calls would fail with 403 terms_not_accepted." >&2; return 1; }
+  api_post "$base" "$key" /v1/terms/accept "{\"version\": $ver}" \
+    || { echo "Accepting the terms failed (HTTP $API_CODE)." >&2; return 1; }
+  echo "Terms v$ver accepted."
 }
 
 # Prints "local" or "<name> <url> <keyspec>"
@@ -173,51 +273,123 @@ ask_bypass() {  # ask_bypass [claude args...] -> sets BYPASS_ARGS
   fi
 }
 
+ask_server_opts() {  # ask_server_opts [claude args...] -> may set QWEN_VISION / CTX before the server starts
+  local a ans
+  for a in "$@"; do case "$a" in -p|--print) return ;; esac; done
+  [[ -t 0 ]] || return
+  if server_up; then
+    echo "Using the running server (context and vision are fixed; change them with: claude-qwen restart)."
+    return
+  fi
+  if [[ -z "${QWEN_VISION:-}" && -f "${MODEL:r}.mmproj.gguf" ]]; then
+    read "ans?Load the vision projector for image input (~1 GB RAM)? [Y/n]: "
+    [[ "$ans" == (n|N|no|NO) ]] && QWEN_VISION=0
+  fi
+  if [[ -z "${QWEN_CTX:-}" ]]; then
+    echo "Context size (the KV cache uses more RAM as it grows):"
+    echo "  1) 100K  (default, best for Claude Code's auto-compaction)"
+    echo "  2) 64K"
+    echo "  3) 32K   (tight: Claude Code compacts often)"
+    read "ans?Choice or token count [1]: "
+    case "$ans" in
+      2) CTX=65536 ;;
+      3) CTX=32768 ;;
+      <4096->) CTX="$ans" ;;
+    esac
+  fi
+}
+
 launch_remote() {  # launch_remote <name> <base-url> <keyspec> [claude args...]
   local name="$1" base="${2%/}" keyspec="$3"; shift 3
-  local key; key="$(read_key "$keyspec")" || exit 1
-  [[ -n "$key" ]] || { echo "Empty API key for $name ($keyspec)" >&2; exit 1; }
+  local interactive=1 a
+  for a in "$@"; do case "$a" in -p|--print) interactive=0 ;; esac; done
+  [[ -t 0 ]] || interactive=0
+  read_key "$name" "$base" "$keyspec" || exit 1
+  local key="$REPLY" body
+  api_get "$base" "$key" /v1/models; body="$API_BODY"
+  if [[ "$API_CODE" == 401 && -n "$KEY_FILE" && $interactive == 1 ]]; then
+    echo "$name rejected the saved key (401); it may have been revoked." >&2
+    rm -f "$KEY_FILE"
+    ask_key "$name" "$base" "$KEY_FILE" || exit 1
+    key="$REPLY"; api_get "$base" "$key" /v1/models; body="$API_BODY"
+  fi
+  [[ "$API_CODE" == 2<-> ]] || { echo "Could not list models from $base/v1/models (HTTP ${API_CODE:-no response}): ${body[1,300]}" >&2; exit 1; }
+  if is_evren "$base"; then evren_terms "$base" "$key" $interactive || exit 1; fi
   local listing
-  # The key goes to curl via stdin (-K -), not argv, so it never shows up in `ps`. printf is a zsh builtin.
-  listing="$(printf 'header = "Authorization: Bearer %s"\n' "$key" | curl -sf -m 30 -K - "$base/v1/models" | python3 -c '
+  # Only chat models (EVREN also lists OCR, embedding, TTS... models that Claude Code can't use).
+  listing="$(print -r -- "$body" | python3 -c '
 import json,sys
 d=json.load(sys.stdin); ms=d.get("data",d) if isinstance(d,dict) else d
+def per_m(x): return ("%.3g" % (x*1e6)) if isinstance(x,(int,float)) else "?"
+rows=[]
 for m in ms:
     i=str(m.get("id",""))
     if not i or any(c in i for c in " \t\n\r"): continue
+    if m.get("task") not in (None,"chat"): continue
     p=m.get("pricing") or {}
-    price="$%s/$%s per M in/out" % (p.get("input_per_m","?"), p.get("output_per_m","?")) if p else ""
+    if "input_per_m" in p:
+        price="$%s/$%s per M in/out" % (p.get("input_per_m","?"), p.get("output_per_m","?"))
+    elif p.get("prompt_token_price") is not None:
+        price="%s/%s %s per M in/out" % (per_m(p["prompt_token_price"]), per_m(p.get("completion_token_price")), p.get("currency") or "")
+        pk=p.get("peak") or {}
+        if pk.get("active_now"): price+=" (peak x%s now)" % pk.get("multiplier")
+    else: price=""
     ctx=m.get("context_length"); ctx=f"{int(ctx)//1000}K ctx" if isinstance(ctx,int) else ""
-    vis="vision" if m.get("vision") else ""
-    print(i+"\t"+"  ".join(x for x in (ctx,price,vis) if x))')" \
-    || { echo "Could not list models from $base/v1/models" >&2; exit 1; }
-  [[ -n "$listing" ]] || { echo "$name returned no models" >&2; exit 1; }
-  local lines=("${(@f)listing}") i pick="${QWEN_REMOTE_MODEL:-}" model=""
+    vis="vision" if m.get("vision") or "image" in (m.get("modalities") or []) else ""
+    note="routing mode: the gateway picks a model" if i=="auto" else ""
+    n=m.get("context_length"); n=str(int(n)) if isinstance(n,int) else ""
+    rows.append((i=="auto", i+"\t"+n+"\t"+"  ".join(x for x in (ctx,price,vis,note) if x)))
+for _,r in sorted(rows, key=lambda r: r[0]): print(r)')" \
+    || { echo "Could not parse the model list from $base/v1/models" >&2; exit 1; }
+  [[ -n "$listing" ]] || { echo "$name returned no chat models" >&2; exit 1; }
+  local lines=("${(@f)listing}") ids=() ctxs=() descs=() i pick="${QWEN_REMOTE_MODEL:-}" model="" def=1 rest
+  for i in {1..${#lines}}; do
+    ids+=("${lines[$i]%%$'\t'*}"); rest="${lines[$i]#*$'\t'}"
+    ctxs+=("${rest%%$'\t'*}"); descs+=("${rest#*$'\t'}")
+  done
+  # Default to the model picked last time on this provider.
+  local lastf="$CONFIG_DIR/.last-model-$name" last=""
+  [[ -r "$lastf" ]] && last="$(<"$lastf")"
+  (( ${ids[(Ie)$last]} )) && def=${ids[(Ie)$last]}
+  [[ -z "$pick" && $interactive == 0 ]] && pick=$def
   if [[ -z "$pick" ]]; then
     echo "Models on $name (all of them are selectable with /model in this session):"
-    for i in {1..${#lines}}; do printf "  %d) %-34s %s\n" $i "${lines[$i]%%$'\t'*}" "${lines[$i]#*$'\t'}"; done
-    read "pick?Start with [1]: "
-    [[ -z "$pick" ]] && pick=1
+    for i in {1..${#lines}}; do printf "  %d) %-34s %s\n" $i "${ids[$i]}" "${descs[$i]}"; done
+    read "pick?Start with [$def]: "
+    [[ -z "$pick" ]] && pick=$def
   fi
   if [[ "$pick" == <-> ]]; then
     (( pick >= 1 && pick <= ${#lines} )) || { echo "Invalid choice: $pick" >&2; exit 1; }
-    model="${lines[$pick]%%$'\t'*}"
+    model="${ids[$pick]}"
   else
     model="$pick"
   fi
+  [[ -z "${QWEN_REMOTE_MODEL:-}" ]] && { mkdir -p "$CONFIG_DIR"; print -r -- "$model" >"$lastf"; }
+  # Background jobs (titles, summaries) go to a small model: QWEN_REMOTE_SMALL_MODEL, or EVREN's recommended one.
+  local small="${QWEN_REMOTE_SMALL_MODEL:-}"
+  if [[ -z "$small" ]] && is_evren "$base" && (( ${ids[(Ie)qwen3.8-flash-next]} )); then small=qwen3.8-flash-next; fi
+  [[ -z "$small" || "$model" == auto ]] && small="$model"
+  # Context window: QWEN_REMOTE_CTX, else context_length from the list or the model's card, else 1M.
+  local ctx="${QWEN_REMOTE_CTX:-}"
+  [[ -z "$ctx" ]] && (( ${ids[(Ie)$model]} )) && ctx="${ctxs[${ids[(Ie)$model]}]}"
+  if [[ -z "$ctx" && "$model" != auto ]] && api_get "$base" "$key" "/v1/models/$model"; then
+    ctx="$(json_field 'd.get("context_length")' "$API_BODY")"
+  fi
+  [[ "$ctx" == <-> ]] || ctx=1000000
   ask_bypass "$@"
-  echo "Starting Claude Code on $name / $model"
+  echo "Starting Claude Code on $name / $model  (context $(( ctx / 1000 ))K, background: $small)"
   # Gateway model discovery registers the provider's /v1/models in the /model picker for this session only.
   ANTHROPIC_BASE_URL="$base" \
   ANTHROPIC_AUTH_TOKEN="$key" \
   ANTHROPIC_MODEL="$model" \
   ANTHROPIC_DEFAULT_OPUS_MODEL="$model" \
   ANTHROPIC_DEFAULT_SONNET_MODEL="$model" \
-  ANTHROPIC_DEFAULT_HAIKU_MODEL="$model" \
+  ANTHROPIC_DEFAULT_HAIKU_MODEL="$small" \
   CLAUDE_CODE_SUBAGENT_MODEL="$model" \
   CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY=1 \
-  CLAUDE_CODE_MAX_CONTEXT_TOKENS="${QWEN_REMOTE_CTX:-1000000}" \
+  CLAUDE_CODE_MAX_CONTEXT_TOKENS="$ctx" \
   CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1 \
+  API_TIMEOUT_MS=3000000 \
     exec claude "${BYPASS_ARGS[@]}" "$@"
 }
 
@@ -345,8 +517,8 @@ setup() {
 
 case "${1:-}" in
   stop)     stop_server; exit 0 ;;
-  start)    choose_model; start_server; exit 0 ;;
-  restart)  QWEN_MODEL="${QWEN_MODEL:-$(running_model)}"; stop_server; choose_model; start_server; exit 0 ;;
+  start)    choose_model; ask_server_opts; start_server; exit 0 ;;
+  restart)  QWEN_MODEL="${QWEN_MODEL:-$(running_model)}"; stop_server; choose_model; ask_server_opts; start_server; exit 0 ;;
   status)   server_up && echo "Running: $URL ($(running_model))" || echo "Stopped"; exit 0 ;;
   log)      exec tail -f "$LOG" ;;
   models)   list_models | while read -r f; do echo "${f:t}  ($(human $(stat -f%z "$f")))"; done; exit 0 ;;
@@ -363,7 +535,22 @@ fi
 
 choose_model
 ask_bypass "$@"
+ask_server_opts "$@"
 start_server
+# Size Claude Code's compaction window from the server's real context (it may have been started with another QWEN_CTX).
+SERVER_CTX="$(curl -sf "$URL/props" | python3 -c 'import sys,json; print(json.load(sys.stdin)["default_generation_settings"]["n_ctx"])' 2>/dev/null)"
+[[ "$SERVER_CTX" == <-> ]] || SERVER_CTX="$CTX"
+# Claude Code won't take a compaction window under 100K, so for smaller contexts keep the window at 100K
+# and compact earlier with a percentage instead (leaving ~16K for the summary), and block before the server overflows.
+COMPACT_ENV=()
+if (( SERVER_CTX >= 102400 )); then
+  COMPACT_ENV=(CLAUDE_CODE_AUTO_COMPACT_WINDOW=$(( SERVER_CTX * 100000 / 102400 )))
+else
+  pct=$(( (SERVER_CTX - 16000) / 1000 )); (( pct < 1 )) && pct=1
+  COMPACT_ENV=(CLAUDE_CODE_AUTO_COMPACT_WINDOW=100000 CLAUDE_AUTOCOMPACT_PCT_OVERRIDE=$pct
+               CLAUDE_CODE_BLOCKING_LIMIT_OVERRIDE=$(( SERVER_CTX - 3000 )))
+  (( SERVER_CTX < 49152 )) && echo "Note: ${SERVER_CTX}-token context is tight for Claude Code (~15K is its own prompt); expect frequent compaction." >&2
+fi
 
 # Session tracking: stop the server when the last session exits (frees RAM, restores the GPU limit).
 mkdir -p "$SESSIONS"
@@ -385,5 +572,4 @@ ANTHROPIC_DEFAULT_HAIKU_MODEL="$ALIAS" \
 CLAUDE_CODE_SUBAGENT_MODEL="$ALIAS" \
 CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1 \
 API_TIMEOUT_MS=3000000 \
-CLAUDE_CODE_AUTO_COMPACT_WINDOW=100000 \
-  claude "${BYPASS_ARGS[@]}" "$@"
+  env "${COMPACT_ENV[@]}" claude "${BYPASS_ARGS[@]}" "$@"
