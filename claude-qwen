@@ -1,575 +1,1035 @@
-#!/bin/zsh
-# claude-qwen: run Claude Code against a local GGUF model (llama.cpp / llama-server).
-#
-#   claude-qwen [claude args]           pick a model, start the server if needed, open Claude Code
-#   claude-qwen download [repo] [file]  download a GGUF from Hugging Face (asks if no repo given)
-#   claude-qwen models                  list downloaded models
-#   claude-qwen setup                   install llama.cpp, link the command, show the sudo rule
-#   claude-qwen start | stop | restart  manage the server without opening Claude Code
-#   claude-qwen status | log            show status / follow the log
-#   claude-qwen version
-#   claude-qwen providers               show remote providers (built-in EVREN + ~/.config/claude-qwen/providers.conf)
-#
-# Data (models, logs): the checkout dir in a git clone, otherwise ~/.claude-qwen (override: CLAUDE_QWEN_HOME)
-#
-# Environment variables:
-#   QWEN_MODEL=<n|file-name>   skip the menu          QWEN_CTX=<tokens> context size (asked at startup if unset)
-#   QWEN_EFFORT=medium         xhigh|medium|low|none  QWEN_MTP=auto|0|1 MTP speculative decoding
-#   QWEN_KEEP=1                keep the server running after the session ends
-#   QWEN_BACKEND=<n|name>      skip the backend menu (local or a provider name)
-#   QWEN_REMOTE_MODEL=<id>     skip the remote model menu (default: the one you picked last time)
-#   QWEN_REMOTE_SMALL_MODEL=<id>  model for background jobs (titles etc.; EVREN default: qwen3.8-flash-next)
-#   EVREN_API_KEY=evren_llm_...   EVREN LLM API key (otherwise asked once and saved to ~/.config/claude-qwen/evren.key)
-#   QWEN_NO_EVREN=1            hide the built-in EVREN backend
-#   QWEN_BYPASS=0|1            skip the "skip permission prompts?" question (1 = --dangerously-skip-permissions)
-#   QWEN_VISION=0|1            skip the vision question; 0 = don't load <model>.mmproj.gguf (saves ~1 GB; no image input)
-#   QWEN_GPU_MB=<MB>           iogpu.wired_limit_mb while the server runs (default: 7/8 of RAM)
-#   QWEN_PORT=8088             QWEN_EXTRA="..." extra llama-server arguments
-set -u
+#!/usr/bin/env python3
+"""claude-qwen: run Claude Code against a local GGUF model (llama.cpp) or a remote Anthropic-compatible API.
 
-VERSION="0.3.0"
-DIR="${0:A:h}"   # real location of this script (symlinks resolved)
-# Data dir: the checkout itself in a git clone (if models/ is next to it), ~/.claude-qwen for brew installs
-if [[ -n "${CLAUDE_QWEN_HOME:-}" ]]; then DATA="$CLAUDE_QWEN_HOME"
-elif [[ -d "$DIR/models" ]]; then DATA="$DIR"
-else DATA="$HOME/.claude-qwen"; fi
-mkdir -p "$DATA"
-# Patched template: next to the script in a clone, ../share/claude-qwen for brew
-TEMPLATE="$DIR/chat_template.jinja"
-[[ -f "$TEMPLATE" ]] || TEMPLATE="${DIR:h}/share/claude-qwen/chat_template.jinja"
-MODELS_DIR="$DATA/models"
-PORT="${QWEN_PORT:-8088}"
-CTX="${QWEN_CTX:-102400}"
-EFFORT="${QWEN_EFFORT:-medium}"
-MTP="${QWEN_MTP:-auto}"
-PIDFILE="$DATA/server.pid"
-LOG="$DATA/server.log"
-SESSIONS="$DATA/sessions"
-URL="http://127.0.0.1:$PORT"
-ALIAS="local-model"
-RAM_MB=$(( $(sysctl -n hw.memsize) / 1048576 ))
-GPU_MB="${QWEN_GPU_MB:-$(( RAM_MB * 7 / 8 ))}"
+  claude-qwen [claude args]           pick a backend and model, start the server if needed, open Claude Code
+  claude-qwen download [repo] [file]  download a GGUF from Hugging Face (asks if no repo given)
+  claude-qwen models                  list downloaded models
+  claude-qwen setup                   check llama.cpp / Claude Code, put the command on PATH, GPU tips
+  claude-qwen start | stop | restart  manage the local server without opening Claude Code
+  claude-qwen status | log            show status / follow the server log
+  claude-qwen providers               show remote providers (built-in EVREN + providers.conf)
+  claude-qwen version | help
 
-server_up() { curl -sf "$URL/health" >/dev/null 2>&1; }
-human() { [[ "$1" == <-> ]] && awk -v n="$1" 'BEGIN{printf "%.1f GB", n/1e9}' || echo "?"; }
+Runs on macOS, Linux and Windows with Python 3.9+ (standard library only).
+Data (models, logs): the checkout dir in a git clone, otherwise ~/.claude-qwen (override: CLAUDE_QWEN_HOME).
+Config (providers.conf, saved keys): ~/.config/claude-qwen, or %APPDATA%\\claude-qwen on Windows.
 
-# --- GPU wired-memory limit (passwordless if the sudoers rule is installed) --
-gpu_limit() { sudo -n /usr/sbin/sysctl "iogpu.wired_limit_mb=$1" >/dev/null 2>&1; }
-sudoers_rule() {
-  echo "$(whoami) ALL=(root) NOPASSWD: /usr/sbin/sysctl iogpu.wired_limit_mb=$GPU_MB, /usr/sbin/sysctl iogpu.wired_limit_mb=0"
-}
+Environment variables:
+  QWEN_MODEL=<n|file-name>      skip the model menu         QWEN_CTX=<tokens>  context size (asked if unset)
+  QWEN_EFFORT=medium            xhigh|medium|low|none       QWEN_MTP=auto|0|1  MTP speculative decoding
+  QWEN_KEEP=1                   keep the server running after the session ends
+  QWEN_BACKEND=<n|name>         skip the backend menu (local or a provider name)
+  QWEN_REMOTE_MODEL=<id>        skip the remote model menu (default: the one you picked last time)
+  QWEN_REMOTE_SMALL_MODEL=<id>  model for background jobs (titles etc.; EVREN default: qwen3.8-flash-next)
+  QWEN_REMOTE_CTX=<tokens>      context window for remote models (default: the model's context_length)
+  EVREN_API_KEY=evren_llm_...   EVREN LLM API key (otherwise asked once and saved to <config>/evren.key)
+  QWEN_NO_EVREN=1               hide the built-in EVREN backend
+  QWEN_BYPASS=0|1               skip the "skip permission prompts?" question (1 = --dangerously-skip-permissions)
+  QWEN_VISION=0|1               skip the vision question; 0 = don't load <model>.mmproj.gguf
+  QWEN_GPU_MB=<MB>              macOS: iogpu.wired_limit_mb while the server runs (default: 7/8 of RAM)
+  QWEN_PORT=8088                QWEN_EXTRA="..." extra llama-server arguments
+"""
+import getpass
+import json
+import os
+import pydoc
+import re
+import shlex
+import shutil
+import signal
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.request
 
-# --- Server ----------------------------------------------------------------
-stop_server() {
-  local pid=""
-  [[ -f "$PIDFILE" ]] && pid="$(cat "$PIDFILE")"
-  kill -0 "$pid" 2>/dev/null || pid="$(pgrep -f "llama-server.*--port $PORT" | head -1)"
-  if [[ -n "$pid" ]]; then
-    kill "$pid"
-    for i in {1..10}; do kill -0 "$pid" 2>/dev/null || break; sleep 1; done
-    kill -0 "$pid" 2>/dev/null && kill -9 "$pid"
-    echo "Server stopped."
-    gpu_limit 0
-  else
-    echo "No server running."
-  fi
-  rm -f "$PIDFILE"
-}
+VERSION = "0.4.0"
+IS_WIN = os.name == "nt"
+IS_MAC = sys.platform == "darwin"
+IS_LINUX = sys.platform.startswith("linux")
 
-start_server() {
-  server_up && return 0
-  [[ -f "$MODEL" ]] || { echo "Model not found: $MODEL" >&2; exit 1; }
-  command -v llama-server >/dev/null || { echo "llama-server not found. Run: claude-qwen setup" >&2; exit 1; }
-  # MTP needs extra GPU memory: enable it if the limit could be raised (or already is high enough)
-  if gpu_limit "$GPU_MB" || (( $(sysctl -n iogpu.wired_limit_mb) >= GPU_MB )); then
-    [[ "$MTP" == auto ]] && MTP=1
-  else
-    [[ "$MTP" == 1 ]] && echo "Warning: could not raise the GPU memory limit (see claude-qwen setup); MTP disabled." >&2
-    MTP=0
-  fi
-  local extra=()
-  [[ "$MTP" == 1 ]] && extra+=(--spec-type draft-mtp --spec-draft-n-max 3)
-  # Vision: <model>.mmproj.gguf next to the model enables image input (QWEN_VISION=0 disables it)
-  local mmproj="${MODEL:r}.mmproj.gguf" vision=off
-  if [[ -f "$mmproj" && "${QWEN_VISION:-1}" != 0 ]]; then extra+=(--mmproj "$mmproj"); vision=on; fi
-  # The stock Qwen3.8 template rejects Claude Code's mid-conversation system messages; use the patched one.
-  [[ "${MODEL:t}" == *[Qq]wen3.8* && -f "$TEMPLATE" ]] && extra+=(--chat-template-file "$TEMPLATE")
-  echo "Loading ${MODEL:t} (~30-60 s, MTP: $([[ $MTP == 1 ]] && echo on || echo off), vision: $vision)..."
-  nohup llama-server \
-    -m "$MODEL" --alias "$ALIAS" \
-    --host 127.0.0.1 --port "$PORT" \
-    -ngl 99 -c "$CTX" -fa on -ctk q8_0 -ctv q8_0 \
-    --jinja --reasoning-effort "$EFFORT" \
-    --temp 1.0 --top-p 0.95 --top-k 20 --min-p 0.0 \
-    --parallel 1 "${extra[@]}" ${=QWEN_EXTRA:-} \
-    >"$LOG" 2>&1 &
-  echo $! >"$PIDFILE"
-  for i in {1..300}; do
-    server_up && { echo "Server ready ($URL)."; return 0; }
-    kill -0 "$(cat "$PIDFILE")" 2>/dev/null || { echo "Server crashed, log: $LOG" >&2; tail -20 "$LOG" >&2; gpu_limit 0; exit 1; }
-    sleep 1
-  done
-  echo "Server start timed out, log: $LOG" >&2; exit 1
-}
+if IS_WIN:  # Windows consoles may not be UTF-8; never crash on a character we can't print
+    for _s in (sys.stdout, sys.stderr):
+        try:
+            _s.reconfigure(errors="replace")
+        except Exception:
+            pass
 
-# --- Remote providers (Anthropic-compatible APIs) --------------------------
-# ~/.config/claude-qwen/providers.conf, one per line:   <name> <base-url> <key>
-#   <key> is env:VAR_NAME, file:/path/to/key.txt, or ask:<file> (asked once, saved with mode 600;
-#   a relative <file> lives next to providers.conf). Join alternatives with |, e.g. env:MY_KEY|ask:my.key
-# Built-in: "evren" (EVREN LLM API) is always offered unless providers.conf defines its own "evren" line
-# or QWEN_NO_EVREN=1. Its key comes from EVREN_API_KEY, otherwise it is asked once and kept in evren.key.
-PROVIDERS_FILE="${CLAUDE_QWEN_PROVIDERS:-$HOME/.config/claude-qwen/providers.conf}"
-CONFIG_DIR="${PROVIDERS_FILE:h}"
-EVREN_URL="https://evren-llmapi.ssyz.org.tr"
-EVREN_KEYSPEC="env:EVREN_API_KEY|ask:evren.key"
 
-list_providers() {
-  local name url key evren=0
-  if [[ -f "$PROVIDERS_FILE" ]]; then
-    while read -r name url key _; do
-      [[ -z "$name" || "$name" == \#* ]] && continue
-      [[ "$name" == evren ]] && evren=1
-      echo "$name $url $key"
-    done < "$PROVIDERS_FILE"
-  fi
-  (( evren )) || [[ "${QWEN_NO_EVREN:-0}" == 1 ]] || echo "evren $EVREN_URL $EVREN_KEYSPEC"
-}
+def env(name, default=""):
+    return os.environ.get(name, default)
 
-is_evren() { [[ "$1" == *evren-llmapi.ssyz.org.tr* ]]; }
 
-key_file() {  # key_file <ask-path> -> absolute path
-  local f="${~1}"
-  [[ "$f" == /* ]] || f="$CONFIG_DIR/$f"
-  print -r -- "$f"
-}
+DIR = os.path.dirname(os.path.realpath(__file__))
+HOME = os.path.expanduser("~")
+# Data dir: the checkout itself in a git clone (if models/ is next to it), ~/.claude-qwen otherwise
+if env("CLAUDE_QWEN_HOME"):
+    DATA = env("CLAUDE_QWEN_HOME")
+elif os.path.isdir(os.path.join(DIR, "models")):
+    DATA = DIR
+else:
+    DATA = os.path.join(HOME, ".claude-qwen")
+# Patched chat template: next to the script in a clone, ../share/claude-qwen for Homebrew
+TEMPLATE = os.path.join(DIR, "chat_template.jinja")
+if not os.path.isfile(TEMPLATE):
+    TEMPLATE = os.path.join(os.path.dirname(DIR), "share", "claude-qwen", "chat_template.jinja")
+MODELS_DIR = os.path.join(DATA, "models")
+PORT = env("QWEN_PORT", "8088")
+EFFORT = env("QWEN_EFFORT", "medium")
+PIDFILE = os.path.join(DATA, "server.pid")
+LOG = os.path.join(DATA, "server.log")
+SESSIONS = os.path.join(DATA, "sessions")
+URL = "http://127.0.0.1:%s" % PORT
+ALIAS = "local-model"
 
-# read_key <name> <base> <keyspec> -> REPLY=key, KEY_FILE=<file> when it came from an ask: file
-read_key() {
-  local name="$1" base="$2" spec alt v f
-  KEY_FILE=""
-  for alt in "${(@s:|:)3}"; do
-    case "$alt" in
-      env:*)  v="${alt#env:}"; [[ -n "${(P)v:-}" ]] && { REPLY="${(P)v}"; return 0 } ;;
-      file:*) f="${~alt#file:}"
-              [[ -r "$f" ]] || { echo "Key file not readable: $f (is the drive mounted?)" >&2; return 1; }
-              REPLY="$(tr -d '[:space:]' < "$f")"; [[ -n "$REPLY" ]] && return 0
-              echo "Key file is empty: $f" >&2; return 1 ;;
-      ask:*)  f="$(key_file "${alt#ask:}")"
-              if [[ -s "$f" ]]; then REPLY="$(tr -d '[:space:]' < "$f")"; KEY_FILE="$f"; return 0; fi
-              ask_key "$name" "$base" "$f"; return $? ;;
-      *)      echo "Unknown key spec '$alt' (use env:VAR, file:/path or ask:file)" >&2; return 1 ;;
-    esac
-  done
-  echo "No API key for $name ($3)" >&2; return 1
-}
+if env("CLAUDE_QWEN_PROVIDERS"):
+    PROVIDERS_FILE = env("CLAUDE_QWEN_PROVIDERS")
+elif IS_WIN:
+    PROVIDERS_FILE = os.path.join(env("APPDATA", HOME), "claude-qwen", "providers.conf")
+else:
+    PROVIDERS_FILE = os.path.join(HOME, ".config", "claude-qwen", "providers.conf")
+CONFIG_DIR = os.path.dirname(PROVIDERS_FILE)
+EVREN_URL = env("EVREN_BASE_URL", "https://evren-llmapi.ssyz.org.tr").rstrip("/")
+EVREN_KEYSPEC = "env:EVREN_API_KEY|ask:evren.key"
+HF = env("HF_ENDPOINT", "https://huggingface.co").rstrip("/")
 
-ask_key() {  # ask_key <name> <base> <file> -> asks for the key, saves it (mode 600), REPLY=key
-  local name="$1" base="$2" f="$3" k
-  [[ -t 0 || -r /dev/tty ]] || { echo "No API key for $name and no terminal to ask for one." >&2; return 1; }
-  {
-    echo "No API key saved for $name."
-    is_evren "$base" && echo "Create one at https://evren.ssyz.org.tr/api-keys (it starts with evren_llm_)."
-  } >&2
-  while true; do
-    read -rs "k?$name API key (hidden, empty to cancel): " </dev/tty; echo >&2
-    k="${k//[[:space:]]/}"
-    [[ -z "$k" ]] && { echo "Cancelled." >&2; return 1; }
-    if [[ "$k" == *[\"\\]* ]]; then echo "That doesn't look like an API key." >&2; continue; fi
-    if is_evren "$base" && [[ "$k" != evren_llm_* ]]; then
-      echo "EVREN LLM keys start with evren_llm_ (evren_plt_ keys don't work on this API)." >&2; continue
-    fi
-    api_get "$base" "$k" /v1/models
-    case "$API_CODE" in
-      2??) break ;;
-      401) echo "The API rejected this key (401). Try again." >&2 ;;
-      *)   echo "Could not verify the key (HTTP ${API_CODE:-no response}); saving it anyway." >&2; break ;;
-    esac
-  done
-  ( umask 077; mkdir -p "${f:h}"; print -r -- "$k" >"$f" ) && chmod 600 "$f" \
-    && echo "Saved to $f (delete it to be asked again)." >&2
-  REPLY="$k"; KEY_FILE="$f"
-}
 
-# api_get <base> <key> <path> / api_post <base> <key> <path> <json>
-#   -> body in API_BODY, HTTP status in API_CODE; returns 0 on 2xx. (Globals: call these outside $(...).)
-# The key goes to curl via stdin (-K -), not argv, so it never shows up in `ps`. printf is a zsh builtin.
-api_get() { api_call "$1" "$2" "$3"; }
-api_post() { api_call "$1" "$2" "$3" -X POST -H "Content-Type: application/json" --data-raw "$4"; }
-api_call() {
-  local base="$1" key="$2" p="$3" out; shift 3
-  out="$(printf 'header = "Authorization: Bearer %s"\n' "$key" | curl -s -m 30 -K - -w $'\n%{http_code}' "$@" "$base$p")"
-  API_CODE="${out##*$'\n'}"; API_BODY="${out%$'\n'*}"
-  [[ "$API_CODE" == 2<-> ]]
-}
+# --- Small helpers -----------------------------------------------------------
+def err(msg):
+    print(msg, file=sys.stderr, flush=True)
 
-json_field() {  # json_field <python-expr over d> <json>   e.g. json_field 'd["accepted"]' "$body"
-  python3 -c 'import json,sys
-try: d=json.loads(sys.argv[2]); v=eval(sys.argv[1])
-except Exception: sys.exit(1)
-print("" if v is None else v)' "$1" "$2" 2>/dev/null
-}
+
+def die(msg, code=1):
+    err(msg)
+    sys.exit(code)
+
+
+def ask(prompt, default=""):
+    try:
+        ans = input(prompt)
+    except EOFError:
+        ans = ""
+    return ans.strip() or default
+
+
+def tty():
+    try:
+        return sys.stdin.isatty()
+    except Exception:
+        return False
+
+
+def yes(ans):
+    return ans.strip().lower() in ("y", "yes", "1")
+
+
+def human(n):
+    return "%.1f GB" % (n / 1e9) if isinstance(n, int) else "?"
+
+
+def is_print(args):
+    return any(a in ("-p", "--print") for a in args)
+
+
+def ram_mb():
+    try:
+        if IS_MAC:
+            return int(subprocess.check_output(["sysctl", "-n", "hw.memsize"])) // 1048576
+        if IS_WIN:
+            import ctypes
+
+            class MS(ctypes.Structure):
+                _fields_ = [("len", ctypes.c_ulong), ("load", ctypes.c_ulong), ("total", ctypes.c_ulonglong),
+                            ("avail", ctypes.c_ulonglong), ("tpage", ctypes.c_ulonglong), ("apage", ctypes.c_ulonglong),
+                            ("tvirt", ctypes.c_ulonglong), ("avirt", ctypes.c_ulonglong), ("aext", ctypes.c_ulonglong)]
+            m = MS()
+            m.len = ctypes.sizeof(MS)
+            ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(m))
+            return m.total // 1048576
+        with open("/proc/meminfo") as f:
+            for line in f:
+                if line.startswith("MemTotal:"):
+                    return int(line.split()[1]) // 1024
+    except Exception:
+        pass
+    return 0
+
+
+RAM_MB = ram_mb()
+GPU_MB = int(env("QWEN_GPU_MB") or RAM_MB * 7 // 8)
+
+
+# --- HTTP ----------------------------------------------------------------------
+def http(method, url, key=None, body=None, timeout=30):
+    """-> (status, text). status 0 means no response. The key stays in this process (never in argv)."""
+    data = json.dumps(body).encode() if body is not None else None
+    req = urllib.request.Request(url, data=data, method=method)
+    req.add_header("User-Agent", "claude-qwen/" + VERSION)
+    if key:
+        req.add_header("Authorization", "Bearer " + key)
+    if data is not None:
+        req.add_header("Content-Type", "application/json")
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return r.status, r.read().decode("utf-8", "replace")
+    except urllib.error.HTTPError as e:
+        return e.code, e.read().decode("utf-8", "replace")
+    except Exception as e:  # URLError, timeouts, connection resets
+        return 0, str(e)
+
+
+def get_json(url, key=None, timeout=30):
+    code, text = http("GET", url, key, timeout=timeout)
+    if code // 100 != 2:
+        return None
+    try:
+        return json.loads(text)
+    except ValueError:
+        return None
+
+
+# --- Processes -----------------------------------------------------------------
+def pid_alive(pid):
+    if not pid or pid <= 0:
+        return False
+    if IS_WIN:
+        import ctypes
+        k = ctypes.windll.kernel32
+        h = k.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+        if not h:
+            return False
+        code = ctypes.c_ulong()
+        ok = k.GetExitCodeProcess(h, ctypes.byref(code))
+        k.CloseHandle(h)
+        return bool(ok) and code.value == 259  # STILL_ACTIVE
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+def kill_pid(pid, force=False):
+    try:
+        if IS_WIN:
+            subprocess.run(["taskkill", "/PID", str(pid), "/T", "/F"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        else:
+            os.kill(pid, signal.SIGKILL if force else signal.SIGTERM)
+    except Exception:
+        pass
+
+
+def read_pidfile():
+    try:
+        with open(PIDFILE) as f:
+            return int(f.read().strip())
+    except Exception:
+        return 0
+
+
+def find_server_pid():
+    pid = read_pidfile()
+    if pid_alive(pid):
+        return pid
+    if not IS_WIN and shutil.which("pgrep"):
+        out = subprocess.run(["pgrep", "-f", "llama-server.*--port %s" % PORT], stdout=subprocess.PIPE,
+                             stderr=subprocess.DEVNULL, universal_newlines=True).stdout.split()
+        if out:
+            return int(out[0])
+    return 0
+
+
+# Started from inside another Claude Code session (an IDE or desktop-app terminal), the parent's session and
+# login variables would make the child use that login instead of ANTHROPIC_AUTH_TOKEN (401 from the backend).
+PARENT_SESSION_VARS = ("CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT", "CLAUDE_CODE_SDK_HAS_HOST_AUTH_REFRESH",
+                       "CLAUDE_CODE_OAUTH_TOKEN", "CLAUDE_CODE_SESSION_ID", "CLAUDE_CODE_HOST_SESSION_ID",
+                       "CLAUDE_CODE_CHILD_SESSION", "CLAUDE_CODE_MESSAGING_SOCKET", "CLAUDE_CODE_MESSAGING_TOKEN",
+                       "CLAUDE_CODE_SESSION_ATTENDED", "USE_LOCAL_OAUTH", "USE_STAGING_OAUTH", "ANTHROPIC_API_KEY")
+
+
+def run_claude(args, child_env, replace):
+    for k in PARENT_SESSION_VARS:
+        child_env.pop(k, None)
+    exe = shutil.which("claude")
+    if not exe:
+        die("Claude Code not found. Install it: https://code.claude.com")
+    if replace and not IS_WIN:
+        os.execve(exe, [exe] + args, child_env)
+    # Ctrl-C belongs to Claude Code while it runs; we only clean up after it exits.
+    old = signal.signal(signal.SIGINT, signal.SIG_IGN)
+    try:
+        return subprocess.call([exe] + args, env=child_env)
+    finally:
+        signal.signal(signal.SIGINT, old)
+
+
+# --- GPU wired-memory limit (macOS; passwordless if the sudoers rule is installed) ---
+def gpu_limit(mb):
+    if not IS_MAC:
+        return False
+    return subprocess.run(["sudo", "-n", "/usr/sbin/sysctl", "iogpu.wired_limit_mb=%d" % mb],
+                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL).returncode == 0
+
+
+def gpu_limit_now():
+    try:
+        return int(subprocess.check_output(["sysctl", "-n", "iogpu.wired_limit_mb"], stderr=subprocess.DEVNULL))
+    except Exception:
+        return 0
+
+
+def sudoers_rule():
+    return ("%s ALL=(root) NOPASSWD: /usr/sbin/sysctl iogpu.wired_limit_mb=%d, /usr/sbin/sysctl iogpu.wired_limit_mb=0"
+            % (getpass.getuser(), GPU_MB))
+
+
+# --- Local server ----------------------------------------------------------------
+def server_up():
+    return http("GET", URL + "/health", timeout=2)[0] == 200
+
+
+def server_props():
+    return get_json(URL + "/props", timeout=5) if server_up() else None
+
+
+def running_model():
+    p = server_props() or {}
+    return p.get("model_path", "") or ""
+
+
+def same_path(a, b):
+    return bool(a) and bool(b) and os.path.normcase(os.path.realpath(a)) == os.path.normcase(os.path.realpath(b))
+
+
+def stop_server(quiet=False):
+    pid = find_server_pid()
+    if pid:
+        kill_pid(pid)
+        for _ in range(10):
+            if not pid_alive(pid):
+                break
+            time.sleep(1)
+        if pid_alive(pid):
+            kill_pid(pid, force=True)
+        if not quiet:
+            print("Server stopped.")
+        gpu_limit(0)
+    elif not quiet:
+        print("No server running.")
+    try:
+        os.remove(PIDFILE)
+    except OSError:
+        pass
+
+
+def start_server(model, ctx, vision):
+    if server_up():
+        return
+    if not os.path.isfile(model):
+        die("Model not found: " + model)
+    exe = shutil.which("llama-server")
+    if not exe:
+        die("llama-server not found. Run: claude-qwen setup")
+    mtp = env("QWEN_MTP", "auto")
+    if IS_MAC:
+        # MTP needs extra GPU memory: enable it if the limit could be raised (or already is high enough)
+        if gpu_limit(GPU_MB) or gpu_limit_now() >= GPU_MB:
+            mtp = "1" if mtp == "auto" else mtp
+        else:
+            if mtp == "1":
+                err("Warning: could not raise the GPU memory limit (see claude-qwen setup); MTP disabled.")
+            mtp = "0"
+    elif mtp == "auto":
+        mtp = "0"  # unknown GPU memory headroom on Linux/Windows: opt in with QWEN_MTP=1
+    extra = []
+    if mtp == "1":
+        extra += ["--spec-type", "draft-mtp", "--spec-draft-n-max", "3"]
+    mmproj = os.path.splitext(model)[0] + ".mmproj.gguf"
+    vis = "off"
+    if os.path.isfile(mmproj) and vision:
+        extra += ["--mmproj", mmproj]
+        vis = "on"
+    # The stock Qwen3.8 template rejects Claude Code's mid-conversation system messages; use the patched one.
+    if re.search(r"qwen3\.8", os.path.basename(model), re.I) and os.path.isfile(TEMPLATE):
+        extra += ["--chat-template-file", TEMPLATE]
+    extra += shlex.split(env("QWEN_EXTRA"), posix=not IS_WIN)
+    print("Loading %s (~30-60 s, MTP: %s, vision: %s)..." % (os.path.basename(model), "on" if mtp == "1" else "off", vis), flush=True)
+    cmd = [exe, "-m", model, "--alias", ALIAS, "--host", "127.0.0.1", "--port", PORT,
+           "-ngl", "99", "-c", str(ctx), "-fa", "on", "-ctk", "q8_0", "-ctv", "q8_0",
+           "--jinja", "--reasoning-effort", EFFORT,
+           "--temp", "1.0", "--top-p", "0.95", "--top-k", "20", "--min-p", "0.0",
+           "--parallel", "1"] + extra
+    os.makedirs(DATA, exist_ok=True)
+    kw = {}
+    if IS_WIN:  # own process group, no console window: survives this terminal closing
+        kw["creationflags"] = 0x00000200 | 0x08000000  # CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW
+    else:
+        kw["start_new_session"] = True
+    with open(LOG, "wb") as log:
+        proc = subprocess.Popen(cmd, stdout=log, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, **kw)
+    with open(PIDFILE, "w") as f:
+        f.write(str(proc.pid))
+    for _ in range(300):
+        if server_up():
+            print("Server ready (%s)." % URL)
+            return
+        if proc.poll() is not None:
+            err("Server crashed, log: " + LOG)
+            err(tail(LOG, 20))
+            gpu_limit(0)
+            sys.exit(1)
+        time.sleep(1)
+    die("Server start timed out, log: " + LOG)
+
+
+def tail(path, n):
+    try:
+        with open(path, "rb") as f:
+            return b"\n".join(f.read().splitlines()[-n:]).decode("utf-8", "replace")
+    except OSError:
+        return ""
+
+
+def follow_log():
+    try:
+        with open(LOG, "rb") as f:
+            data = f.read()
+            sys.stdout.write(b"\n".join(data.splitlines()[-10:]).decode("utf-8", "replace") + "\n")
+            while True:
+                chunk = f.read()
+                if chunk:
+                    sys.stdout.write(chunk.decode("utf-8", "replace"))
+                    sys.stdout.flush()
+                else:
+                    time.sleep(0.5)
+    except FileNotFoundError:
+        die("No log yet: " + LOG)
+    except KeyboardInterrupt:
+        pass
+
+
+# --- Sessions: stop the server when the last session exits -----------------------
+def live_sessions(exclude=None):
+    os.makedirs(SESSIONS, exist_ok=True)
+    n = 0
+    for name in os.listdir(SESSIONS):
+        path = os.path.join(SESSIONS, name)
+        pid = int(name) if name.isdigit() else 0
+        if pid == exclude:
+            continue
+        if pid_alive(pid):
+            n += 1
+        else:
+            try:
+                os.remove(path)
+            except OSError:
+                pass
+    return n
+
+
+# --- Models ----------------------------------------------------------------------
+def list_models():
+    # vision projectors (mmproj / <model>.mmproj.gguf) and external MTP sidecars are not main models
+    try:
+        names = sorted(os.listdir(MODELS_DIR))
+    except OSError:
+        return []
+    return [os.path.join(MODELS_DIR, n) for n in names
+            if n.endswith(".gguf") and not n.startswith("mmproj") and not n.endswith(".mmproj.gguf") and "FastMTP" not in n]
+
+
+def choose_model():
+    models = list_models()
+    if not models:
+        die("No models found. Download one: claude-qwen download <hf-repo>")
+    running = running_model()
+    pick = env("QWEN_MODEL")
+    default = 1
+    for i, m in enumerate(models, 1):
+        if same_path(m, running):
+            default = i
+    if not pick:
+        if len(models) == 1 or not tty():
+            pick = str(default)
+        else:
+            print("Which model?")
+            for i, m in enumerate(models, 1):
+                tag = "  [vision]" if os.path.isfile(os.path.splitext(m)[0] + ".mmproj.gguf") else ""
+                if same_path(m, running):
+                    tag += "  [running]"
+                print("  %d) %s  (%s)%s" % (i, os.path.splitext(os.path.basename(m))[0], human(os.path.getsize(m)), tag))
+            pick = ask("Choice [%d]: " % default, str(default))
+    if pick.isdigit():
+        if not 1 <= int(pick) <= len(models):
+            die("Invalid choice: " + pick)
+        model = models[int(pick) - 1]
+    else:
+        model = os.path.join(MODELS_DIR, os.path.basename(pick))
+        if not model.endswith(".gguf"):
+            model += ".gguf"
+    if running and not same_path(running, model):
+        others = live_sessions()
+        if others and not yes(ask("%d open session(s) use another model; switching will move them to the new model too. Continue? [y/N]: " % others)):
+            sys.exit(1)
+        stop_server()
+    return model
+
+
+def ask_bypass(args):
+    if any(a in ("--dangerously-skip-permissions", "-p", "--print") or a.startswith("--permission-mode") for a in args):
+        return []
+    ans = env("QWEN_BYPASS")
+    if not ans:
+        if not tty():
+            return []
+        ans = ask("Skip all permission prompts this session (--dangerously-skip-permissions)? [y/N]: ")
+    if yes(ans):
+        print("Permission prompts are off for this session.")
+        return ["--dangerously-skip-permissions"]
+    return []
+
+
+def ask_server_opts(args, model):
+    """-> (ctx, vision) for a server that is about to start."""
+    ctx = int(env("QWEN_CTX") or 102400)
+    vision = env("QWEN_VISION", "1") != "0"
+    if is_print(args) or not tty():
+        return ctx, vision
+    if server_up():
+        print("Using the running server (context and vision are fixed; change them with: claude-qwen restart).")
+        return ctx, vision
+    if not env("QWEN_VISION") and os.path.isfile(os.path.splitext(model)[0] + ".mmproj.gguf"):
+        if ask("Load the vision projector for image input (~1 GB RAM)? [Y/n]: ").lower() in ("n", "no"):
+            vision = False
+    if not env("QWEN_CTX"):
+        print("Context size (the KV cache uses more RAM as it grows):")
+        print("  1) 100K  (default, best for Claude Code's auto-compaction)")
+        print("  2) 64K")
+        print("  3) 32K   (tight: Claude Code compacts often)")
+        ans = ask("Choice or token count [1]: ", "1")
+        if ans == "2":
+            ctx = 65536
+        elif ans == "3":
+            ctx = 32768
+        elif ans.isdigit() and int(ans) >= 4096:
+            ctx = int(ans)
+    return ctx, vision
+
+
+def compaction_env(server_ctx):
+    # Claude Code won't take a compaction window under 100K, so for smaller contexts keep the window at 100K
+    # and compact earlier with a percentage instead (leaving ~16K for the summary), and block before the server overflows.
+    if server_ctx >= 102400:
+        return {"CLAUDE_CODE_AUTO_COMPACT_WINDOW": str(server_ctx * 100000 // 102400)}
+    if server_ctx < 49152:
+        err("Note: %d-token context is tight for Claude Code (~15K is its own prompt); expect frequent compaction." % server_ctx)
+    return {"CLAUDE_CODE_AUTO_COMPACT_WINDOW": "100000",
+            "CLAUDE_AUTOCOMPACT_PCT_OVERRIDE": str(max(1, (server_ctx - 16000) // 1000)),
+            "CLAUDE_CODE_BLOCKING_LIMIT_OVERRIDE": str(server_ctx - 3000)}
+
+
+def launch_local(args):
+    model = choose_model()
+    bypass = ask_bypass(args)
+    ctx, vision = ask_server_opts(args, model)
+    start_server(model, ctx, vision)
+    # Size the compaction window from the server's real context (it may have been started with another QWEN_CTX).
+    try:
+        server_ctx = int((server_props() or {})["default_generation_settings"]["n_ctx"])
+    except Exception:
+        server_ctx = ctx
+    me = os.getpid()
+    os.makedirs(SESSIONS, exist_ok=True)
+    open(os.path.join(SESSIONS, str(me)), "w").close()
+
+    def cleanup(*_):
+        try:
+            os.remove(os.path.join(SESSIONS, str(me)))
+        except OSError:
+            pass
+        if live_sessions(exclude=me) == 0 and env("QWEN_KEEP", "0") != "1":
+            stop_server(quiet=True)
+
+    if not IS_WIN:
+        for s in (signal.SIGTERM, signal.SIGHUP):
+            signal.signal(s, lambda num, _frame: sys.exit(128 + num))
+    child = dict(os.environ)
+    child.update({
+        "ANTHROPIC_BASE_URL": URL, "ANTHROPIC_AUTH_TOKEN": "local", "ANTHROPIC_MODEL": ALIAS,
+        "ANTHROPIC_DEFAULT_OPUS_MODEL": ALIAS, "ANTHROPIC_DEFAULT_SONNET_MODEL": ALIAS,
+        "ANTHROPIC_DEFAULT_HAIKU_MODEL": ALIAS, "CLAUDE_CODE_SUBAGENT_MODEL": ALIAS,
+        "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1", "API_TIMEOUT_MS": "3000000",
+    })
+    child.update(compaction_env(server_ctx))
+    try:
+        rc = run_claude(bypass + args, child, replace=False)
+    finally:
+        cleanup()
+    sys.exit(rc)
+
+
+# --- Remote providers (Anthropic-compatible APIs) ------------------------------------
+# providers.conf, one per line:   <name> <base-url> <key>
+#   <key> is env:VAR_NAME, file:/path/to/key.txt, or ask:<file> (asked once, saved with mode 600; a relative
+#   <file> lives next to providers.conf). Join alternatives with |, e.g. env:MY_KEY|ask:my.key
+# Built-in: "evren" (EVREN LLM API) is always offered unless providers.conf has its own "evren" line or QWEN_NO_EVREN=1.
+def list_providers():
+    provs = []
+    try:
+        with open(PROVIDERS_FILE, encoding="utf-8") as f:
+            for line in f:
+                parts = line.split(None, 2)
+                if len(parts) < 3 or parts[0].startswith("#"):
+                    continue
+                provs.append((parts[0], parts[1], parts[2].strip()))
+    except OSError:
+        pass
+    if env("QWEN_NO_EVREN", "0") != "1" and not any(p[0] == "evren" for p in provs):
+        provs.append(("evren", EVREN_URL, EVREN_KEYSPEC))
+    return provs
+
+
+def is_evren(base):
+    return base.rstrip("/") == EVREN_URL or "evren-llmapi.ssyz.org.tr" in base
+
+
+def key_file(spec):
+    p = os.path.expanduser(spec)
+    return p if os.path.isabs(p) else os.path.join(CONFIG_DIR, p)
+
+
+def read_key(name, base, spec):
+    """-> (key, file it was saved in for ask: keys, else None)"""
+    for alt in spec.split("|"):
+        kind, _, val = alt.strip().partition(":")
+        if kind == "env":
+            if env(val):
+                return env(val).strip(), None
+        elif kind == "file":
+            path = os.path.expanduser(val)
+            try:
+                with open(path, encoding="utf-8") as f:
+                    k = "".join(f.read().split())
+            except OSError:
+                die("Key file not readable: %s (is the drive mounted?)" % path)
+            if not k:
+                die("Key file is empty: " + path)
+            return k, None
+        elif kind == "ask":
+            path = key_file(val)
+            try:
+                with open(path, encoding="utf-8") as f:
+                    k = "".join(f.read().split())
+                if k:
+                    return k, path
+            except OSError:
+                pass
+            return ask_key(name, base, path), path
+        else:
+            die("Unknown key spec '%s' (use env:VAR, file:/path or ask:file)" % alt)
+    die("No API key for %s (%s)" % (name, spec))
+
+
+def ask_key(name, base, path):
+    if not tty():
+        die("No API key for %s and no terminal to ask for one." % name)
+    err("No API key saved for %s." % name)
+    if is_evren(base):
+        err("Create one at https://evren.ssyz.org.tr/api-keys (it starts with evren_llm_).")
+    while True:
+        k = "".join(getpass.getpass("%s API key (hidden, empty to cancel): " % name).split())
+        if not k:
+            die("Cancelled.")
+        if is_evren(base) and not k.startswith("evren_llm_"):
+            err("EVREN LLM keys start with evren_llm_ (evren_plt_ keys don't work on this API).")
+            continue
+        code, _ = http("GET", base + "/v1/models", k)
+        if code // 100 == 2:
+            break
+        if code == 401:
+            err("The API rejected this key (401). Try again.")
+            continue
+        err("Could not verify the key (HTTP %s); saving it anyway." % (code or "no response"))
+        break
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as f:
+        f.write(k + "\n")
+    try:
+        os.chmod(path, 0o600)
+    except OSError:
+        pass
+    err("Saved to %s (delete it to be asked again)." % path)
+    return k
+
 
 # EVREN asks every account to accept its terms of use once (otherwise: 403 terms_not_accepted).
-evren_terms() {  # evren_terms <base> <key> [interactive=1]
-  local base="$1" key="$2" st ver acc ans
-  api_get "$base" "$key" /v1/terms/status && st="$API_BODY" || { echo "Could not check EVREN terms status (HTTP $API_CODE)." >&2; return 0; }
-  acc="$(json_field 'd.get("accepted")' "$st")"; ver="$(json_field 'd.get("current_version")' "$st")"
-  [[ "$acc" == True ]] && return 0
-  [[ "$ver" == <-> ]] || { echo "Unexpected terms status from EVREN: $st" >&2; return 1; }
-  if [[ "${3:-1}" != 1 ]]; then
-    echo "EVREN terms of use v$ver are not accepted yet. Run claude-qwen interactively once to accept them." >&2; return 1
-  fi
-  echo "EVREN requires you to accept its LLM terms of use (v$ver) once before the first call."
-  read "ans?Show the terms now? [Y/n]: " </dev/tty
-  if [[ "$ans" != (n|N|no|NO) ]]; then
-    api_get "$base" "$key" /v1/terms/text \
-      && json_field 'd["content"]' "$API_BODY" | ${=PAGER:-less} \
-      || echo "Could not fetch the terms text (HTTP $API_CODE); read them at https://evren.ssyz.org.tr" >&2
-  fi
-  read "ans?Accept the EVREN LLM terms of use v$ver? [y/N]: " </dev/tty
-  [[ "$ans" == (y|Y|yes|YES) ]] || { echo "Not accepted; EVREN calls would fail with 403 terms_not_accepted." >&2; return 1; }
-  api_post "$base" "$key" /v1/terms/accept "{\"version\": $ver}" \
-    || { echo "Accepting the terms failed (HTTP $API_CODE)." >&2; return 1; }
-  echo "Terms v$ver accepted."
-}
+def evren_terms(base, key, interactive):
+    st = get_json(base + "/v1/terms/status", key)
+    if st is None:
+        err("Could not check EVREN terms status.")
+        return
+    if st.get("accepted"):
+        return
+    ver = st.get("current_version")
+    if not isinstance(ver, int):
+        die("Unexpected terms status from EVREN: %s" % st)
+    if not interactive:
+        die("EVREN terms of use v%d are not accepted yet. Run claude-qwen interactively once to accept them." % ver)
+    print("EVREN requires you to accept its LLM terms of use (v%d) once before the first call." % ver)
+    if ask("Show the terms now? [Y/n]: ").lower() not in ("n", "no"):
+        txt = get_json(base + "/v1/terms/text", key)
+        if txt and txt.get("content"):
+            pydoc.pager(txt["content"])
+        else:
+            err("Could not fetch the terms text; read them at https://evren.ssyz.org.tr")
+    if not yes(ask("Accept the EVREN LLM terms of use v%d? [y/N]: " % ver)):
+        die("Not accepted; EVREN calls would fail with 403 terms_not_accepted.")
+    code, text = http("POST", base + "/v1/terms/accept", key, {"version": ver})
+    if code // 100 != 2:
+        die("Accepting the terms failed (HTTP %s): %s" % (code, text[:300]))
+    print("Terms v%d accepted." % ver)
 
-# Prints "local" or "<name> <url> <keyspec>"
-choose_backend() {
-  local provs=("${(@f)$(list_providers)}")
-  [[ -z "${provs[1]:-}" ]] && { echo local; return; }
-  local pick="${QWEN_BACKEND:-}" i
-  if [[ -z "$pick" ]]; then
-    {
-      echo "Which backend?"
-      echo "  1) local  (llama.cpp, models in $MODELS_DIR)"
-      for i in {1..${#provs}}; do echo "  $((i+1))) ${provs[$i]%% *}  (${${provs[$i]#* }%% *})"; done
-    } >&2
-    read "pick?Choice [1]: " </dev/tty
-    [[ -z "$pick" ]] && pick=1
-  fi
-  [[ "$pick" == 1 || "$pick" == local ]] && { echo local; return; }
-  if [[ "$pick" == <-> ]]; then
-    (( pick >= 2 && pick <= ${#provs} + 1 )) || { echo "Invalid choice: $pick" >&2; exit 1; }
-    echo "${provs[$((pick-1))]}"; return
-  fi
-  for i in {1..${#provs}}; do [[ "${provs[$i]%% *}" == "$pick" ]] && { echo "${provs[$i]}"; return; }; done
-  echo "Unknown backend: $pick" >&2; exit 1
-}
 
-ask_bypass() {  # ask_bypass [claude args...] -> sets BYPASS_ARGS
-  BYPASS_ARGS=()
-  local a ans="${QWEN_BYPASS:-}"
-  # Don't ask if the caller already chose a permission mode, or for non-interactive -p runs.
-  for a in "$@"; do
-    case "$a" in --dangerously-skip-permissions|--permission-mode*|-p|--print) return ;; esac
-  done
-  if [[ -z "$ans" ]]; then
-    [[ -t 0 ]] || return
-    read "ans?Skip all permission prompts this session (--dangerously-skip-permissions)? [y/N]: "
-  fi
-  if [[ "$ans" == (y|Y|yes|YES|1) ]]; then
-    BYPASS_ARGS=(--dangerously-skip-permissions)
-    echo "Permission prompts are off for this session."
-  fi
-}
+def choose_backend():
+    """-> None for local, else (name, url, keyspec)"""
+    provs = list_providers()
+    if not provs:
+        return None
+    pick = env("QWEN_BACKEND")
+    if not pick:
+        if not tty():
+            return None
+        print("Which backend?")
+        print("  1) local  (llama.cpp, models in %s)" % MODELS_DIR)
+        for i, p in enumerate(provs, 2):
+            print("  %d) %s  (%s)" % (i, p[0], p[1]))
+        pick = ask("Choice [1]: ", "1")
+    if pick in ("1", "local"):
+        return None
+    if pick.isdigit():
+        if not 2 <= int(pick) <= len(provs) + 1:
+            die("Invalid choice: " + pick)
+        return provs[int(pick) - 2]
+    for p in provs:
+        if p[0] == pick:
+            return p
+    die("Unknown backend: " + pick)
 
-ask_server_opts() {  # ask_server_opts [claude args...] -> may set QWEN_VISION / CTX before the server starts
-  local a ans
-  for a in "$@"; do case "$a" in -p|--print) return ;; esac; done
-  [[ -t 0 ]] || return
-  if server_up; then
-    echo "Using the running server (context and vision are fixed; change them with: claude-qwen restart)."
-    return
-  fi
-  if [[ -z "${QWEN_VISION:-}" && -f "${MODEL:r}.mmproj.gguf" ]]; then
-    read "ans?Load the vision projector for image input (~1 GB RAM)? [Y/n]: "
-    [[ "$ans" == (n|N|no|NO) ]] && QWEN_VISION=0
-  fi
-  if [[ -z "${QWEN_CTX:-}" ]]; then
-    echo "Context size (the KV cache uses more RAM as it grows):"
-    echo "  1) 100K  (default, best for Claude Code's auto-compaction)"
-    echo "  2) 64K"
-    echo "  3) 32K   (tight: Claude Code compacts often)"
-    read "ans?Choice or token count [1]: "
-    case "$ans" in
-      2) CTX=65536 ;;
-      3) CTX=32768 ;;
-      <4096->) CTX="$ans" ;;
-    esac
-  fi
-}
 
-launch_remote() {  # launch_remote <name> <base-url> <keyspec> [claude args...]
-  local name="$1" base="${2%/}" keyspec="$3"; shift 3
-  local interactive=1 a
-  for a in "$@"; do case "$a" in -p|--print) interactive=0 ;; esac; done
-  [[ -t 0 ]] || interactive=0
-  read_key "$name" "$base" "$keyspec" || exit 1
-  local key="$REPLY" body
-  api_get "$base" "$key" /v1/models; body="$API_BODY"
-  if [[ "$API_CODE" == 401 && -n "$KEY_FILE" && $interactive == 1 ]]; then
-    echo "$name rejected the saved key (401); it may have been revoked." >&2
-    rm -f "$KEY_FILE"
-    ask_key "$name" "$base" "$KEY_FILE" || exit 1
-    key="$REPLY"; api_get "$base" "$key" /v1/models; body="$API_BODY"
-  fi
-  [[ "$API_CODE" == 2<-> ]] || { echo "Could not list models from $base/v1/models (HTTP ${API_CODE:-no response}): ${body[1,300]}" >&2; exit 1; }
-  if is_evren "$base"; then evren_terms "$base" "$key" $interactive || exit 1; fi
-  local listing
-  # Only chat models (EVREN also lists OCR, embedding, TTS... models that Claude Code can't use).
-  listing="$(print -r -- "$body" | python3 -c '
-import json,sys
-d=json.load(sys.stdin); ms=d.get("data",d) if isinstance(d,dict) else d
-def per_m(x): return ("%.3g" % (x*1e6)) if isinstance(x,(int,float)) else "?"
-rows=[]
-for m in ms:
-    i=str(m.get("id",""))
-    if not i or any(c in i for c in " \t\n\r"): continue
-    if m.get("task") not in (None,"chat"): continue
-    p=m.get("pricing") or {}
-    if "input_per_m" in p:
-        price="$%s/$%s per M in/out" % (p.get("input_per_m","?"), p.get("output_per_m","?"))
-    elif p.get("prompt_token_price") is not None:
-        price="%s/%s %s per M in/out" % (per_m(p["prompt_token_price"]), per_m(p.get("completion_token_price")), p.get("currency") or "")
-        pk=p.get("peak") or {}
-        if pk.get("active_now"): price+=" (peak x%s now)" % pk.get("multiplier")
-    else: price=""
-    ctx=m.get("context_length"); ctx=f"{int(ctx)//1000}K ctx" if isinstance(ctx,int) else ""
-    vis="vision" if m.get("vision") or "image" in (m.get("modalities") or []) else ""
-    note="routing mode: the gateway picks a model" if i=="auto" else ""
-    n=m.get("context_length"); n=str(int(n)) if isinstance(n,int) else ""
-    rows.append((i=="auto", i+"\t"+n+"\t"+"  ".join(x for x in (ctx,price,vis,note) if x)))
-for _,r in sorted(rows, key=lambda r: r[0]): print(r)')" \
-    || { echo "Could not parse the model list from $base/v1/models" >&2; exit 1; }
-  [[ -n "$listing" ]] || { echo "$name returned no chat models" >&2; exit 1; }
-  local lines=("${(@f)listing}") ids=() ctxs=() descs=() i pick="${QWEN_REMOTE_MODEL:-}" model="" def=1 rest
-  for i in {1..${#lines}}; do
-    ids+=("${lines[$i]%%$'\t'*}"); rest="${lines[$i]#*$'\t'}"
-    ctxs+=("${rest%%$'\t'*}"); descs+=("${rest#*$'\t'}")
-  done
-  # Default to the model picked last time on this provider.
-  local lastf="$CONFIG_DIR/.last-model-$name" last=""
-  [[ -r "$lastf" ]] && last="$(<"$lastf")"
-  (( ${ids[(Ie)$last]} )) && def=${ids[(Ie)$last]}
-  [[ -z "$pick" && $interactive == 0 ]] && pick=$def
-  if [[ -z "$pick" ]]; then
-    echo "Models on $name (all of them are selectable with /model in this session):"
-    for i in {1..${#lines}}; do printf "  %d) %-34s %s\n" $i "${ids[$i]}" "${descs[$i]}"; done
-    read "pick?Start with [$def]: "
-    [[ -z "$pick" ]] && pick=$def
-  fi
-  if [[ "$pick" == <-> ]]; then
-    (( pick >= 1 && pick <= ${#lines} )) || { echo "Invalid choice: $pick" >&2; exit 1; }
-    model="${ids[$pick]}"
-  else
-    model="$pick"
-  fi
-  [[ -z "${QWEN_REMOTE_MODEL:-}" ]] && { mkdir -p "$CONFIG_DIR"; print -r -- "$model" >"$lastf"; }
-  # Background jobs (titles, summaries) go to a small model: QWEN_REMOTE_SMALL_MODEL, or EVREN's recommended one.
-  local small="${QWEN_REMOTE_SMALL_MODEL:-}"
-  if [[ -z "$small" ]] && is_evren "$base" && (( ${ids[(Ie)qwen3.8-flash-next]} )); then small=qwen3.8-flash-next; fi
-  [[ -z "$small" || "$model" == auto ]] && small="$model"
-  # Context window: QWEN_REMOTE_CTX, else context_length from the list or the model's card, else 1M.
-  local ctx="${QWEN_REMOTE_CTX:-}"
-  [[ -z "$ctx" ]] && (( ${ids[(Ie)$model]} )) && ctx="${ctxs[${ids[(Ie)$model]}]}"
-  if [[ -z "$ctx" && "$model" != auto ]] && api_get "$base" "$key" "/v1/models/$model"; then
-    ctx="$(json_field 'd.get("context_length")' "$API_BODY")"
-  fi
-  [[ "$ctx" == <-> ]] || ctx=1000000
-  ask_bypass "$@"
-  echo "Starting Claude Code on $name / $model  (context $(( ctx / 1000 ))K, background: $small)"
-  # Gateway model discovery registers the provider's /v1/models in the /model picker for this session only.
-  ANTHROPIC_BASE_URL="$base" \
-  ANTHROPIC_AUTH_TOKEN="$key" \
-  ANTHROPIC_MODEL="$model" \
-  ANTHROPIC_DEFAULT_OPUS_MODEL="$model" \
-  ANTHROPIC_DEFAULT_SONNET_MODEL="$model" \
-  ANTHROPIC_DEFAULT_HAIKU_MODEL="$small" \
-  CLAUDE_CODE_SUBAGENT_MODEL="$model" \
-  CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY=1 \
-  CLAUDE_CODE_MAX_CONTEXT_TOKENS="$ctx" \
-  CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1 \
-  API_TIMEOUT_MS=3000000 \
-    exec claude "${BYPASS_ARGS[@]}" "$@"
-}
+def model_rows(listing):
+    """Chat models from /v1/models as [(id, context_length or None, description)], 'auto' last."""
+    ms = listing.get("data", listing) if isinstance(listing, dict) else listing
+    rows = []
 
-# --- Models ----------------------------------------------------------------
-list_models() {
-  # vision projectors (mmproj / <model>.mmproj.gguf) and external MTP sidecars are not main models
-  local f
-  for f in "$MODELS_DIR"/*.gguf(N); do
-    [[ "${f:t}" == mmproj* || "${f:t}" == *.mmproj.gguf || "${f:t}" == *FastMTP* ]] && continue
-    echo "$f"
-  done
-}
+    def per_m(x):
+        return ("%.3g" % (x * 1e6)) if isinstance(x, (int, float)) else "?"
+    for m in ms if isinstance(ms, list) else []:
+        mid = str(m.get("id", ""))
+        if not mid or re.search(r"\s", mid):
+            continue
+        if m.get("task") not in (None, "chat"):  # EVREN also lists OCR, embedding, TTS... models
+            continue
+        p = m.get("pricing") or {}
+        if "input_per_m" in p:
+            price = "$%s/$%s per M in/out" % (p.get("input_per_m", "?"), p.get("output_per_m", "?"))
+        elif p.get("prompt_token_price") is not None:
+            price = "%s/%s %s per M in/out" % (per_m(p["prompt_token_price"]), per_m(p.get("completion_token_price")),
+                                              p.get("currency") or "")
+            peak = p.get("peak") or {}
+            if peak.get("active_now"):
+                price += " (peak x%s now)" % peak.get("multiplier")
+        else:
+            price = ""
+        n = m.get("context_length")
+        n = int(n) if isinstance(n, int) else None
+        ctx = "%dK ctx" % (n // 1000) if n else ""
+        vis = "vision" if m.get("vision") or "image" in (m.get("modalities") or []) else ""
+        note = "routing mode: the gateway picks a model" if mid == "auto" else ""
+        rows.append((mid, n, "  ".join(x for x in (ctx, price, vis, note) if x)))
+    rows.sort(key=lambda r: r[0] == "auto")
+    return rows
 
-running_model() {
-  server_up && curl -s "$URL/props" | python3 -c 'import json,sys;print(json.load(sys.stdin).get("model_path",""))' 2>/dev/null
-}
 
-choose_model() {
-  local models=("${(@f)$(list_models)}")
-  [[ -z "${models[1]:-}" ]] && { echo "No models found. Download one: claude-qwen download <hf-repo>" >&2; exit 1; }
-  local running="$(running_model)" pick="${QWEN_MODEL:-}" i def=1
-  for i in {1..${#models}}; do [[ "${models[$i]}" == "$running" ]] && def=$i; done
-  if [[ -z "$pick" ]]; then
-    if (( ${#models} == 1 )); then
-      pick=1
-    else
-      echo "Which model?"
-      for i in {1..${#models}}; do
-        local tag=""; [[ -f "${models[$i]:r}.mmproj.gguf" ]] && tag="  [vision]"
-        [[ "${models[$i]}" == "$running" ]] && tag="$tag  [running]"
-        printf "  %d) %s  (%s)%s\n" $i "${models[$i]:t:r}" "$(human $(stat -f%z "${models[$i]}"))" "$tag"
-      done
-      read "pick?Choice [$def]: "
-      [[ -z "$pick" ]] && pick=$def
-    fi
-  fi
-  if [[ "$pick" == <-> ]]; then
-    (( pick >= 1 && pick <= ${#models} )) || { echo "Invalid choice: $pick" >&2; exit 1; }
-    MODEL="${models[$pick]}"
-  else
-    MODEL="$MODELS_DIR/${pick:t}"; [[ "$MODEL" == *.gguf ]] || MODEL="$MODEL.gguf"
-  fi
-  if [[ -n "$running" && "$running" != "$MODEL" ]]; then
-    local others=0 f
-    mkdir -p "$SESSIONS"
-    for f in "$SESSIONS"/*(N); do kill -0 "${f:t}" 2>/dev/null && others=$((others+1)) || rm -f "$f"; done
-    if (( others > 0 )); then
-      read "yn?$others open session(s) use another model; switching will move them to the new model too. Continue? [y/N]: "
-      [[ "$yn" == [yY]* ]] || exit 1
-    fi
-    stop_server
-  fi
-}
+def launch_remote(name, base, keyspec, args):
+    base = base.rstrip("/")
+    interactive = tty() and not is_print(args)
+    key, keyfile = read_key(name, base, keyspec)
+    code, body = http("GET", base + "/v1/models", key)
+    if code == 401 and keyfile and interactive:
+        err("%s rejected the saved key (401); it may have been revoked." % name)
+        try:
+            os.remove(keyfile)
+        except OSError:
+            pass
+        key = ask_key(name, base, keyfile)
+        code, body = http("GET", base + "/v1/models", key)
+    if code // 100 != 2:
+        die("Could not list models from %s/v1/models (HTTP %s): %s" % (base, code or "no response", body[:300]))
+    if is_evren(base):
+        evren_terms(base, key, interactive)
+    try:
+        rows = model_rows(json.loads(body))
+    except ValueError:
+        die("Could not parse the model list from %s/v1/models" % base)
+    if not rows:
+        die("%s returned no chat models" % name)
+    ids = [r[0] for r in rows]
+    lastf = os.path.join(CONFIG_DIR, ".last-model-" + name)
+    default = 1
+    try:
+        with open(lastf, encoding="utf-8") as f:
+            last = f.read().strip()
+        if last in ids:
+            default = ids.index(last) + 1
+    except OSError:
+        pass
+    pick = env("QWEN_REMOTE_MODEL")
+    if not pick and not interactive:
+        pick = str(default)
+    if not pick:
+        print("Models on %s (all of them are selectable with /model in this session):" % name)
+        for i, r in enumerate(rows, 1):
+            print("  %d) %-34s %s" % (i, r[0], r[2]))
+        pick = ask("Start with [%d]: " % default, str(default))
+    if pick.isdigit():
+        if not 1 <= int(pick) <= len(rows):
+            die("Invalid choice: " + pick)
+        model = ids[int(pick) - 1]
+    else:
+        model = pick
+    if not env("QWEN_REMOTE_MODEL"):
+        os.makedirs(CONFIG_DIR, exist_ok=True)
+        with open(lastf, "w", encoding="utf-8") as f:
+            f.write(model + "\n")
+    # Background jobs (titles, summaries) go to a small model: QWEN_REMOTE_SMALL_MODEL, or EVREN's recommended one.
+    small = env("QWEN_REMOTE_SMALL_MODEL")
+    if not small and is_evren(base) and "qwen3.8-flash-next" in ids:
+        small = "qwen3.8-flash-next"
+    if not small or model == "auto":
+        small = model
+    # Context window: QWEN_REMOTE_CTX, else context_length from the list or the model's card, else 1M.
+    ctx = env("QWEN_REMOTE_CTX")
+    if not ctx and model in ids and rows[ids.index(model)][1]:
+        ctx = str(rows[ids.index(model)][1])
+    if not ctx and model != "auto":
+        card = get_json(base + "/v1/models/" + model, key) or {}
+        if isinstance(card.get("context_length"), int):
+            ctx = str(card["context_length"])
+    if not ctx.isdigit():
+        ctx = "1000000"
+    bypass = ask_bypass(args)
+    print("Starting Claude Code on %s / %s  (context %dK, background: %s)" % (name, model, int(ctx) // 1000, small), flush=True)
+    child = dict(os.environ)
+    child.update({
+        "ANTHROPIC_BASE_URL": base, "ANTHROPIC_AUTH_TOKEN": key, "ANTHROPIC_MODEL": model,
+        "ANTHROPIC_DEFAULT_OPUS_MODEL": model, "ANTHROPIC_DEFAULT_SONNET_MODEL": model,
+        "ANTHROPIC_DEFAULT_HAIKU_MODEL": small, "CLAUDE_CODE_SUBAGENT_MODEL": model,
+        # Gateway model discovery registers the provider's /v1/models in the /model picker for this session only.
+        "CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY": "1",
+        "CLAUDE_CODE_MAX_CONTEXT_TOKENS": ctx,
+        "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1", "API_TIMEOUT_MS": "3000000",
+    })
+    sys.exit(run_claude(bypass + args, child, replace=True))
 
-download() {
-  local repo="${1:-}" file="${2:-}"
-  [[ -z "$repo" ]] && read "repo?Hugging Face repo (e.g. unsloth/Qwen3.8-27B-GGUF): "
-  repo="${repo#https://huggingface.co/}"; repo="${repo%%/tree/*}"; repo="${repo%/}"
-  [[ "$repo" == */* ]] || { echo "Invalid repo: $repo" >&2; exit 1; }
-  if [[ -z "$file" ]]; then
-    local listing
-    listing="$(curl -sf "https://huggingface.co/api/models/$repo/tree/main?recursive=true" | python3 -c '
-import json,sys
-for f in json.load(sys.stdin):
-    p=f["path"]
-    if any(c in p for c in "\t\n\r") or not isinstance(f.get("size",0),int): continue
-    if p.endswith(".gguf") and "mmproj" not in p.lower() and "fastmtp" not in p.lower():
-        print(str(f.get("size",0))+"\t"+p)' | sort -n)"
-    [[ -z "$listing" ]] && { echo "Could not read the repo, or it has no GGUF files: $repo" >&2; exit 1; }
-    local lines=("${(@f)listing}") i size p fit
-    echo "RAM: $(( RAM_MB / 1024 )) GB (leave ~6 GB for context + OS)"
-    for i in {1..${#lines}}; do
-      size="${lines[$i]%%$'\t'*}"; p="${lines[$i]#*$'\t'}"
-      [[ "$size" == <-> ]] || size=0
-      fit="fits"; (( size / 1048576 > RAM_MB - 6144 )) && fit="TOO BIG"
-      [[ -f "$MODELS_DIR/${p:t}" ]] && fit="downloaded"
-      printf "  %2d) %-70s %8s  %s\n" $i "$p" "$(human $size)" "$fit"
-    done
-    local pick; read "pick?Which one? (number): "
-    [[ "$pick" == <-> ]] && (( pick >= 1 && pick <= ${#lines} )) || { echo "Invalid choice." >&2; exit 1; }
-    file="${lines[$pick]#*$'\t'}"
-  fi
-  mkdir -p "$MODELS_DIR"
-  local out="$MODELS_DIR/${file:t}"
-  fetch "$repo" "$file" "$out" || exit 1
-  # Offer the vision projector (enables image input in Claude Code)
-  local proj
-  proj="$(curl -sf "https://huggingface.co/api/models/$repo/tree/main?recursive=true" | python3 -c '
-import json,sys
-fs=[f["path"] for f in json.load(sys.stdin) if "mmproj" in f["path"].lower() and f["path"].endswith(".gguf") and not any(c in f["path"] for c in "\t\n\r")]
-fs.sort(key=lambda p: (0 if "f16" in p.lower() and "bf16" not in p.lower() else 1 if "bf16" in p.lower() else 2, p))
-print(fs[0] if fs else "")')"
-  if [[ -n "$proj" && ! -f "${out:r}.mmproj.gguf" ]]; then
-    local yn; read "yn?This repo has a vision projector ($proj, ~1 GB) for image input. Download it? [Y/n]: "
-    [[ "$yn" == [nN]* ]] || fetch "$repo" "$proj" "${out:r}.mmproj.gguf" || exit 1
-  fi
-}
 
-fetch() {  # fetch <repo> <file> <out>; -C - resumes an interrupted download
-  echo "Downloading: $1/$2 -> $3"
-  if curl -fL -C - --retry 5 --progress-bar -o "$3.part" "https://huggingface.co/$1/resolve/main/$2"; then
-    mv "$3.part" "$3" && echo "Done: ${3:t}"
-  else
-    echo "Download interrupted; run the same command again to resume." >&2; return 1
-  fi
-}
+# --- Download ----------------------------------------------------------------------
+def hf_tree(repo):
+    return get_json("%s/api/models/%s/tree/main?recursive=true" % (HF, repo), timeout=60)
 
-setup() {
-  command -v brew >/dev/null || { echo "Homebrew is required: https://brew.sh" >&2; exit 1; }
-  command -v llama-server >/dev/null || brew install llama.cpp
-  command -v claude >/dev/null || echo "Claude Code not found: https://code.claude.com"
-  if [[ "$DIR" != */Cellar/* ]]; then
-    mkdir -p "$HOME/.local/bin" && ln -sf "$DIR/claude-qwen" "$HOME/.local/bin/claude-qwen"
-    echo "claude-qwen -> ~/.local/bin/claude-qwen (make sure this directory is on your PATH)"
-  fi
-  echo "Data directory: $DATA"
-  echo
-  echo "Optional (for MTP / large contexts): to let claude-qwen raise the GPU memory limit"
-  echo "without a password while the server runs, run this in a SEPARATE terminal:"
-  echo
-  echo "  echo '$(sudoers_rule)' | sudo tee /etc/sudoers.d/claude-qwen.tmp >/dev/null && sudo chmod 440 /etc/sudoers.d/claude-qwen.tmp && sudo visudo -cf /etc/sudoers.d/claude-qwen.tmp && sudo mv /etc/sudoers.d/claude-qwen.tmp /etc/sudoers.d/claude-qwen"
-  echo
-  list_models | grep -q . || echo "To download a model: claude-qwen download unsloth/Qwen3.8-27B-GGUF"
-}
 
-case "${1:-}" in
-  stop)     stop_server; exit 0 ;;
-  start)    choose_model; ask_server_opts; start_server; exit 0 ;;
-  restart)  QWEN_MODEL="${QWEN_MODEL:-$(running_model)}"; stop_server; choose_model; ask_server_opts; start_server; exit 0 ;;
-  status)   server_up && echo "Running: $URL ($(running_model))" || echo "Stopped"; exit 0 ;;
-  log)      exec tail -f "$LOG" ;;
-  models)   list_models | while read -r f; do echo "${f:t}  ($(human $(stat -f%z "$f")))"; done; exit 0 ;;
-  download) shift; download "$@"; exit $? ;;
-  setup)    setup; exit 0 ;;
-  version|--version) echo "claude-qwen $VERSION"; exit 0 ;;
-  providers) echo "Config: $PROVIDERS_FILE"; list_providers | awk '{print "  "$1"  "$2"  ("$3")"}'; exit 0 ;;
-esac
+def download(repo="", file=""):
+    if not repo:
+        repo = ask("Hugging Face repo (e.g. unsloth/Qwen3.8-27B-GGUF): ")
+    repo = re.sub(r"^https?://huggingface\.co/", "", repo).split("/tree/")[0].strip("/")
+    if repo.count("/") != 1:
+        die("Invalid repo: " + repo)
+    tree = None
+    if not file:
+        tree = hf_tree(repo)
+        files = sorted(((f.get("size") or 0, f["path"]) for f in tree or []
+                        if isinstance(f, dict) and f.get("path", "").endswith(".gguf")
+                        and "mmproj" not in f["path"].lower() and "fastmtp" not in f["path"].lower()
+                        and isinstance(f.get("size", 0), int)), key=lambda x: x[0])
+        if not files:
+            die("Could not read the repo, or it has no GGUF files: " + repo)
+        if RAM_MB:
+            print("RAM: %d GB (leave ~6 GB for context + OS)" % (RAM_MB // 1024))
+        for i, (size, p) in enumerate(files, 1):
+            fit = "TOO BIG" if RAM_MB and size // 1048576 > RAM_MB - 6144 else "fits" if RAM_MB else ""
+            if os.path.isfile(os.path.join(MODELS_DIR, os.path.basename(p))):
+                fit = "downloaded"
+            print("  %2d) %-70s %8s  %s" % (i, p, human(size), fit))
+        pick = ask("Which one? (number): ")
+        if not pick.isdigit() or not 1 <= int(pick) <= len(files):
+            die("Invalid choice.")
+        file = files[int(pick) - 1][1]
+    os.makedirs(MODELS_DIR, exist_ok=True)
+    out = os.path.join(MODELS_DIR, os.path.basename(file))
+    if not fetch(repo, file, out):
+        sys.exit(1)
+    # Offer the vision projector (enables image input in Claude Code)
+    tree = tree if tree is not None else hf_tree(repo)
+    projs = [f["path"] for f in tree or [] if isinstance(f, dict) and "mmproj" in f.get("path", "").lower()
+             and f["path"].endswith(".gguf")]
+    projs.sort(key=lambda p: (0 if "f16" in p.lower() and "bf16" not in p.lower() else 1 if "bf16" in p.lower() else 2, p))
+    target = os.path.splitext(out)[0] + ".mmproj.gguf"
+    if projs and not os.path.isfile(target):
+        if tty() and ask("This repo has a vision projector (%s, ~1 GB) for image input. Download it? [Y/n]: " % projs[0]).lower() not in ("n", "no"):
+            if not fetch(repo, projs[0], target):
+                sys.exit(1)
 
-BACKEND="$(choose_backend)" || exit 1
-if [[ "$BACKEND" != local ]]; then
-  launch_remote ${=BACKEND} "$@"
-fi
 
-choose_model
-ask_bypass "$@"
-ask_server_opts "$@"
-start_server
-# Size Claude Code's compaction window from the server's real context (it may have been started with another QWEN_CTX).
-SERVER_CTX="$(curl -sf "$URL/props" | python3 -c 'import sys,json; print(json.load(sys.stdin)["default_generation_settings"]["n_ctx"])' 2>/dev/null)"
-[[ "$SERVER_CTX" == <-> ]] || SERVER_CTX="$CTX"
-# Claude Code won't take a compaction window under 100K, so for smaller contexts keep the window at 100K
-# and compact earlier with a percentage instead (leaving ~16K for the summary), and block before the server overflows.
-COMPACT_ENV=()
-if (( SERVER_CTX >= 102400 )); then
-  COMPACT_ENV=(CLAUDE_CODE_AUTO_COMPACT_WINDOW=$(( SERVER_CTX * 100000 / 102400 )))
-else
-  pct=$(( (SERVER_CTX - 16000) / 1000 )); (( pct < 1 )) && pct=1
-  COMPACT_ENV=(CLAUDE_CODE_AUTO_COMPACT_WINDOW=100000 CLAUDE_AUTOCOMPACT_PCT_OVERRIDE=$pct
-               CLAUDE_CODE_BLOCKING_LIMIT_OVERRIDE=$(( SERVER_CTX - 3000 )))
-  (( SERVER_CTX < 49152 )) && echo "Note: ${SERVER_CTX}-token context is tight for Claude Code (~15K is its own prompt); expect frequent compaction." >&2
-fi
+def fetch(repo, file, out):
+    """Download with resume: a .part file continues where it stopped (HTTP Range)."""
+    url = "%s/%s/resolve/main/%s" % (HF, repo, file)
+    part = out + ".part"
+    print("Downloading: %s/%s -> %s" % (repo, file, out))
+    for attempt in range(6):
+        have = os.path.getsize(part) if os.path.exists(part) else 0
+        req = urllib.request.Request(url, headers={"User-Agent": "claude-qwen/" + VERSION})
+        if have:
+            req.add_header("Range", "bytes=%d-" % have)
+        try:
+            with urllib.request.urlopen(req, timeout=60) as r:
+                if have and r.status != 206:
+                    have = 0  # server ignored the range: start over
+                total = have + int(r.headers.get("Content-Length") or 0)
+                with open(part, "ab" if have else "wb") as f:
+                    done, t0, shown = have, time.time(), 0.0
+                    while True:
+                        chunk = r.read(1 << 20)
+                        if not chunk:
+                            break
+                        f.write(chunk)
+                        done += len(chunk)
+                        now = time.time()
+                        if now - shown > 0.5:
+                            shown = now
+                            rate = (done - have) / max(now - t0, 1e-6) / 1e6
+                            pct = " %5.1f%%" % (100.0 * done / total) if total else ""
+                            sys.stderr.write("\r  %s / %s%s  %.1f MB/s   " % (human(done), human(total) if total else "?", pct, rate))
+                            sys.stderr.flush()
+                sys.stderr.write("\n")
+                if total and done < total:
+                    raise IOError("connection closed early")
+            os.replace(part, out)
+            print("Done: " + os.path.basename(out))
+            return True
+        except urllib.error.HTTPError as e:
+            if e.code == 416 and have:  # range past the end: the .part file is already complete
+                os.replace(part, out)
+                print("Done: " + os.path.basename(out))
+                return True
+            err("\nDownload failed: HTTP %d" % e.code)
+            return False
+        except KeyboardInterrupt:
+            err("\nDownload interrupted; run the same command again to resume.")
+            return False
+        except Exception as e:
+            err("\nConnection problem (%s); retrying..." % e)
+            time.sleep(min(2 ** attempt, 30))
+    err("Download interrupted; run the same command again to resume.")
+    return False
 
-# Session tracking: stop the server when the last session exits (frees RAM, restores the GPU limit).
-mkdir -p "$SESSIONS"
-touch "$SESSIONS/$$"
-cleanup() {
-  rm -f "$SESSIONS/$$"
-  local f
-  for f in "$SESSIONS"/*(N); do kill -0 "${f:t}" 2>/dev/null || rm -f "$f"; done
-  if [[ -z "$(ls -A "$SESSIONS")" && "${QWEN_KEEP:-0}" != 1 ]]; then stop_server >/dev/null; fi
-}
-trap cleanup EXIT INT TERM
 
-ANTHROPIC_BASE_URL="$URL" \
-ANTHROPIC_AUTH_TOKEN="local" \
-ANTHROPIC_MODEL="$ALIAS" \
-ANTHROPIC_DEFAULT_OPUS_MODEL="$ALIAS" \
-ANTHROPIC_DEFAULT_SONNET_MODEL="$ALIAS" \
-ANTHROPIC_DEFAULT_HAIKU_MODEL="$ALIAS" \
-CLAUDE_CODE_SUBAGENT_MODEL="$ALIAS" \
-CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1 \
-API_TIMEOUT_MS=3000000 \
-  env "${COMPACT_ENV[@]}" claude "${BYPASS_ARGS[@]}" "$@"
+# --- Setup -------------------------------------------------------------------------
+LLAMA_RELEASES = "https://github.com/ggml-org/llama.cpp/releases"
+
+
+def setup():
+    brew = shutil.which("brew")
+    if shutil.which("llama-server"):
+        print("llama-server: " + shutil.which("llama-server"))
+    elif brew and not IS_WIN:
+        subprocess.call([brew, "install", "llama.cpp"])
+    elif IS_MAC:
+        die("Homebrew is required to install llama.cpp: https://brew.sh")
+    else:
+        print("llama-server not found. Install llama.cpp and put llama-server on your PATH:")
+        print("  prebuilt binaries (CUDA, Vulkan, CPU): " + LLAMA_RELEASES)
+        if IS_LINUX:
+            print("  or with Homebrew on Linux: brew install llama.cpp")
+    if not shutil.which("claude"):
+        print("Claude Code not found: https://code.claude.com")
+    script = os.path.realpath(__file__)
+    if IS_WIN:
+        print("Add this folder to your PATH so claude-qwen.cmd works from any terminal:")
+        print("  " + DIR)
+        print("  PowerShell: $p=[Environment]::GetEnvironmentVariable('Path','User'); "
+              "[Environment]::SetEnvironmentVariable('Path', \"$p;%s\", 'User')" % DIR)
+    elif "/Cellar/" not in script:
+        bindir = os.path.join(HOME, ".local", "bin")
+        os.makedirs(bindir, exist_ok=True)
+        link = os.path.join(bindir, "claude-qwen")
+        if os.path.islink(link) or os.path.exists(link):
+            os.remove(link)
+        os.symlink(script, link)
+        print("claude-qwen -> ~/.local/bin/claude-qwen (make sure this directory is on your PATH)")
+    print("Data directory: " + DATA)
+    print("Config directory: " + CONFIG_DIR)
+    if IS_MAC:
+        print()
+        print("Optional (for MTP / large contexts): to let claude-qwen raise the GPU memory limit")
+        print("without a password while the server runs, run this in a SEPARATE terminal:")
+        print()
+        print("  echo '%s' | sudo tee /etc/sudoers.d/claude-qwen.tmp >/dev/null && sudo chmod 440 /etc/sudoers.d/claude-qwen.tmp"
+              " && sudo visudo -cf /etc/sudoers.d/claude-qwen.tmp && sudo mv /etc/sudoers.d/claude-qwen.tmp /etc/sudoers.d/claude-qwen"
+              % sudoers_rule())
+    else:
+        print()
+        print("GPU: llama-server offloads all layers (-ngl 99). MTP speculative decoding is off by default here;")
+        print("turn it on with QWEN_MTP=1 if your GPU has a few GB to spare.")
+    print()
+    if not list_models():
+        print("To download a model: claude-qwen download unsloth/Qwen3.8-27B-GGUF")
+
+
+# --- Main --------------------------------------------------------------------------
+def main(argv):
+    cmd = argv[0] if argv else ""
+    os.makedirs(DATA, exist_ok=True)
+    if cmd == "stop":
+        stop_server()
+    elif cmd in ("start", "restart"):
+        if cmd == "restart":
+            if not env("QWEN_MODEL") and running_model():
+                os.environ["QWEN_MODEL"] = running_model()
+            stop_server()
+        model = choose_model()
+        ctx, vision = ask_server_opts([], model)
+        start_server(model, ctx, vision)
+    elif cmd == "status":
+        print("Running: %s (%s)" % (URL, running_model()) if server_up() else "Stopped")
+    elif cmd == "log":
+        follow_log()
+    elif cmd == "models":
+        for m in list_models():
+            print("%s  (%s)" % (os.path.basename(m), human(os.path.getsize(m))))
+    elif cmd == "download":
+        download(*(argv[1:3]))
+    elif cmd == "setup":
+        setup()
+    elif cmd in ("version", "--version"):
+        print("claude-qwen " + VERSION)
+    elif cmd == "providers":
+        print("Config: " + PROVIDERS_FILE)
+        for p in list_providers():
+            print("  %s  %s  (%s)" % p)
+    elif cmd == "help":  # --help / -h go to Claude Code
+        print(__doc__)
+    else:
+        backend = choose_backend()
+        if backend:
+            launch_remote(backend[0], backend[1], backend[2], argv)
+        launch_local(argv)
+
+
+if __name__ == "__main__":
+    try:
+        main(sys.argv[1:])
+    except KeyboardInterrupt:
+        print()
+        sys.exit(130)
