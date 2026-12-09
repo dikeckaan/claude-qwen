@@ -102,6 +102,9 @@ class Mock(http.server.BaseHTTPRequestHandler):
             return self.send(200, data)
         if not self.authed():
             return
+        if p.startswith("/v1/models") and not self.state["accepted"]:
+            return self.send(403, {"error": {"message": "terms not accepted: GET /v1/terms/text, POST /v1/terms/accept",
+                                             "type": "terms_not_accepted"}})
         if p == "/v1/models":
             return self.send(200, {"data": [
                 {"id": "auto", "task": "chat", "context_length": 32768},
@@ -289,6 +292,21 @@ class ClaudeQwenTest(unittest.TestCase):
         r = self.run_cq("-p", "x", QWEN_BACKEND="evren", EVREN_API_KEY="evren_llm_good")
         self.assertEqual(r.returncode, 1)
         self.assertIn("not accepted yet", r.stdout)
+        self.assertIn("QWEN_ACCEPT_TERMS=1", r.stdout)
+        self.assertEqual(Mock.state["accept_calls"], [])
+
+    def test_evren_terms_accept_by_env(self):
+        Mock.state["accepted"] = False
+        r = self.run_cq("-p", "x", QWEN_BACKEND="evren", EVREN_API_KEY="evren_llm_good", QWEN_ACCEPT_TERMS="1")
+        self.assertEqual(r.returncode, 0, r.stdout)
+        self.assertEqual(Mock.state["accept_calls"], [{"version": 4}])
+        self.assertEqual(self.claude_call()["env"]["ANTHROPIC_MODEL"], "glm-5.3")
+
+    def test_evren_terms_declined_by_env(self):
+        Mock.state["accepted"] = False
+        r = self.run_cq("-p", "x", QWEN_BACKEND="evren", EVREN_API_KEY="evren_llm_good", QWEN_ACCEPT_TERMS="0")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("Not accepted", r.stdout)
         self.assertEqual(Mock.state["accept_calls"], [])
 
     def test_no_key_noninteractive(self):

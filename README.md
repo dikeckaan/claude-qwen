@@ -115,7 +115,7 @@ QWEN_BACKEND=evren claude-qwen     # or skip the menu
 ```
 
 1. **Key:** create one at <https://evren.ssyz.org.tr/api-keys>. It starts with `evren_llm_`; `evren_plt_` keys don't work on the LLM API. On first launch claude-qwen asks for it with hidden input, checks it against the API and saves it to `~/.config/claude-qwen/evren.key` (`%APPDATA%\claude-qwen\evren.key` on Windows). If `EVREN_API_KEY` is set, it is used instead. If the saved key is later rejected (for example, revoked), you're asked for a new one.
-2. **Terms:** EVREN requires each account to accept its terms of use once. If yours aren't accepted yet, claude-qwen shows them and asks you to accept. `-p` runs don't ask; they stop with a message instead.
+2. **Terms:** EVREN requires each account to accept its terms of use once; until then it refuses every call, the model list included. If yours aren't accepted yet, claude-qwen offers to show them and asks whether to accept. `-p` runs don't ask: they stop with a message unless `QWEN_ACCEPT_TERMS=1` is set (`0` declines without asking).
 3. **Models:** only chat models are listed. Prices are in CR per million tokens. On weekdays 09:00–18:00 (Istanbul time) prices double, and the menu says so when that applies. For agentic coding, `deepseek-v4.1-flash` is a good default (1M context, vision, cheap). `glm-5.3` is EVREN's flagship, for the hardest tasks, and you can switch to it with `/model glm-5.3`. `auto` lets the gateway route each request, but its context is small (32K).
 
 To change the built-in entry (for example, its key spec), add your own `evren` line to `providers.conf`.
@@ -163,6 +163,7 @@ Each one skips a question or changes a default.
 | `QWEN_BACKEND` | (menu) | `local`, a provider name, or a number |
 | `QWEN_MODEL` | (menu) | Local model: a number or a file name |
 | `QWEN_REMOTE_MODEL` | (menu, last pick) | Remote model ID |
+| `QWEN_ACCEPT_TERMS` | (ask) | `1` accepts the EVREN terms without asking (also in `-p` runs), `0` declines |
 | `QWEN_REMOTE_SMALL_MODEL` | main model | Model for background jobs. On EVREN defaults to `qwen3.8-flash-next` |
 | `QWEN_REMOTE_CTX` | model's `context_length` | Context window Claude Code assumes for a remote model (1M if unknown) |
 | `EVREN_API_KEY` | (ask) | EVREN key. If unset, asked once and saved |

@@ -43,7 +43,7 @@ import time
 import urllib.error
 import urllib.request
 
-VERSION = "0.4.0"
+VERSION = "0.4.1"
 IS_WIN = os.name == "nt"
 IS_MAC = sys.platform == "darwin"
 IS_LINUX = sys.platform.startswith("linux")
@@ -651,6 +651,8 @@ def ask_key(name, base, path):
         if code == 401:
             err("The API rejected this key (401). Try again.")
             continue
+        if code == 403 and is_evren(base):
+            break  # valid key, terms not accepted yet: evren_terms asks next
         err("Could not verify the key (HTTP %s); saving it anyway." % (code or "no response"))
         break
     os.makedirs(os.path.dirname(path), exist_ok=True)
@@ -665,7 +667,8 @@ def ask_key(name, base, path):
     return k
 
 
-# EVREN asks every account to accept its terms of use once (otherwise: 403 terms_not_accepted).
+# EVREN asks every account to accept its terms of use once; until then every call, /v1/models
+# included, fails with 403 terms_not_accepted. QWEN_ACCEPT_TERMS=1 accepts without asking, 0 declines.
 def evren_terms(base, key, interactive):
     st = get_json(base + "/v1/terms/status", key)
     if st is None:
@@ -676,17 +679,25 @@ def evren_terms(base, key, interactive):
     ver = st.get("current_version")
     if not isinstance(ver, int):
         die("Unexpected terms status from EVREN: %s" % st)
-    if not interactive:
-        die("EVREN terms of use v%d are not accepted yet. Run claude-qwen interactively once to accept them." % ver)
-    print("EVREN requires you to accept its LLM terms of use (v%d) once before the first call." % ver)
-    if ask("Show the terms now? [Y/n]: ").lower() not in ("n", "no"):
-        txt = get_json(base + "/v1/terms/text", key)
-        if txt and txt.get("content"):
-            pydoc.pager(txt["content"])
-        else:
-            err("Could not fetch the terms text; read them at https://evren.ssyz.org.tr")
-    if not yes(ask("Accept the EVREN LLM terms of use v%d? [y/N]: " % ver)):
-        die("Not accepted; EVREN calls would fail with 403 terms_not_accepted.")
+    pre = env("QWEN_ACCEPT_TERMS")
+    if pre and not yes(pre):
+        die("Not accepted (QWEN_ACCEPT_TERMS=%s); EVREN calls would fail with 403 terms_not_accepted." % pre)
+    if pre:
+        print("Accepting the EVREN LLM terms of use v%d (QWEN_ACCEPT_TERMS=%s)." % (ver, pre))
+    elif not interactive:
+        die("EVREN terms of use v%d are not accepted yet. Run claude-qwen interactively once to read and accept "
+            "them, or set QWEN_ACCEPT_TERMS=1 to accept them without asking." % ver)
+    else:
+        print("Your EVREN account has not accepted the LLM terms of use (v%d) yet; EVREN refuses every call "
+              "until it does." % ver)
+        if ask("Show the terms now? [Y/n]: ").lower() not in ("n", "no"):
+            txt = get_json(base + "/v1/terms/text", key)
+            if txt and txt.get("content"):
+                pydoc.pager(txt["content"])
+            else:
+                err("Could not fetch the terms text; read them at https://evren.ssyz.org.tr")
+        if not yes(ask("Accept the EVREN LLM terms of use v%d now? [y/N]: " % ver)):
+            die("Not accepted; EVREN calls would fail with 403 terms_not_accepted.")
     code, text = http("POST", base + "/v1/terms/accept", key, {"version": ver})
     if code // 100 != 2:
         die("Accepting the terms failed (HTTP %s): %s" % (code, text[:300]))
@@ -766,10 +777,12 @@ def launch_remote(name, base, keyspec, args):
             pass
         key = ask_key(name, base, keyfile)
         code, body = http("GET", base + "/v1/models", key)
+    if is_evren(base) and code // 100 in (2, 4) and code != 401:
+        evren_terms(base, key, interactive)
+        if code == 403:
+            code, body = http("GET", base + "/v1/models", key)
     if code // 100 != 2:
         die("Could not list models from %s/v1/models (HTTP %s): %s" % (base, code or "no response", body[:300]))
-    if is_evren(base):
-        evren_terms(base, key, interactive)
     try:
         rows = model_rows(json.loads(body))
     except ValueError:
