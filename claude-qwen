@@ -43,7 +43,7 @@ import time
 import urllib.error
 import urllib.request
 
-VERSION = "0.4.1"
+VERSION = "0.4.2"
 IS_WIN = os.name == "nt"
 IS_MAC = sys.platform == "darwin"
 IS_LINUX = sys.platform.startswith("linux")
@@ -952,6 +952,45 @@ def fetch(repo, file, out):
 LLAMA_RELEASES = "https://github.com/ggml-org/llama.cpp/releases"
 
 
+def path_with(current, folder):
+    """User PATH value with folder appended, or None if it is already there."""
+    parts = [x for x in (current or "").split(";") if x]
+    norm = os.path.normcase(os.path.normpath(folder))
+    if any(os.path.normcase(os.path.normpath(os.path.expandvars(x))) == norm for x in parts):
+        return None
+    return ";".join(parts + [folder])
+
+
+def win_add_to_path(folder):
+    """Add folder to the user PATH in the registry (works the same from cmd and PowerShell)."""
+    import winreg
+    with winreg.OpenKey(winreg.HKEY_CURRENT_USER, "Environment", 0,
+                        winreg.KEY_READ | winreg.KEY_SET_VALUE) as k:
+        try:
+            cur, kind = winreg.QueryValueEx(k, "Path")
+        except OSError:
+            cur, kind = "", winreg.REG_EXPAND_SZ
+        new = path_with(cur, folder)
+        if new is None:
+            print("On your PATH: " + folder)
+            return
+        if tty() and ask("Add %s to your user PATH so 'claude-qwen' works in any terminal? [Y/n]: "
+                         % folder).lower() in ("n", "no"):
+            print("Not changed. To run it without PATH: python \"%s\"" % os.path.join(folder, "claude-qwen"))
+            return
+        if not tty():
+            print("Add this folder to your user PATH so 'claude-qwen' works in any terminal: " + folder)
+            return
+        winreg.SetValueEx(k, "Path", 0, kind if kind in (winreg.REG_SZ, winreg.REG_EXPAND_SZ)
+                          else winreg.REG_EXPAND_SZ, new)
+    try:  # tell Explorer so new terminals pick it up
+        import ctypes
+        ctypes.windll.user32.SendMessageTimeoutW(0xFFFF, 0x1A, 0, "Environment", 2, 5000, ctypes.byref(ctypes.c_ulong()))
+    except Exception:
+        pass
+    print("Added to your user PATH: %s\nClose this terminal and open a new one, then run: claude-qwen" % folder)
+
+
 def setup():
     brew = shutil.which("brew")
     if shutil.which("llama-server"):
@@ -961,7 +1000,8 @@ def setup():
     elif IS_MAC:
         die("Homebrew is required to install llama.cpp: https://brew.sh")
     else:
-        print("llama-server not found. Install llama.cpp and put llama-server on your PATH:")
+        print("llama-server not found. Only local models need it (EVREN and other APIs work without it).")
+        print("To use local models, install llama.cpp and put llama-server on your PATH:")
         print("  prebuilt binaries (CUDA, Vulkan, CPU): " + LLAMA_RELEASES)
         if IS_LINUX:
             print("  or with Homebrew on Linux: brew install llama.cpp")
@@ -969,10 +1009,7 @@ def setup():
         print("Claude Code not found: https://code.claude.com")
     script = os.path.realpath(__file__)
     if IS_WIN:
-        print("Add this folder to your PATH so claude-qwen.cmd works from any terminal:")
-        print("  " + DIR)
-        print("  PowerShell: $p=[Environment]::GetEnvironmentVariable('Path','User'); "
-              "[Environment]::SetEnvironmentVariable('Path', \"$p;%s\", 'User')" % DIR)
+        win_add_to_path(DIR)
     elif "/Cellar/" not in script:
         bindir = os.path.join(HOME, ".local", "bin")
         os.makedirs(bindir, exist_ok=True)

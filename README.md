@@ -68,12 +68,19 @@ On Linux, `setup` installs llama.cpp with Homebrew if you have it. Otherwise it 
 
 1. Install [Python 3.9+](https://www.python.org/downloads/) and [Claude Code](https://code.claude.com).
 2. For local models, download a [llama.cpp release](https://github.com/ggml-org/llama.cpp/releases) (CUDA or Vulkan build) and put the folder containing `llama-server.exe` on your `PATH`. Remote backends don't need it.
-3. Clone the repo and run setup:
+3. Open a terminal (Command Prompt or PowerShell, both work; it starts in your user folder), then clone the repo and run setup. Setup offers to add the folder to your user PATH:
 
-```powershell
-git clone https://github.com/dikeckaan/claude-qwen.git $HOME\claude-qwen
-python $HOME\claude-qwen\claude-qwen setup    # prints the command that adds the folder to your PATH
-claude-qwen
+```bat
+git clone https://github.com/dikeckaan/claude-qwen.git
+python claude-qwen\claude-qwen setup
+```
+
+4. Close the terminal, open a new one and run `claude-qwen`.
+
+To update later, run this from your user folder:
+
+```bat
+git -C claude-qwen pull
 ```
 
 `claude-qwen.cmd` is the Windows launcher. It runs the script with `py -3`, or with `python` if the Python launcher isn't installed.

@@ -131,6 +131,20 @@ class Mock(http.server.BaseHTTPRequestHandler):
         self.send(404, {})
 
 
+class PathWithTest(unittest.TestCase):
+    def test_path_with(self):
+        import importlib.machinery
+        import importlib.util
+        loader = importlib.machinery.SourceFileLoader("cq", SCRIPT)
+        spec = importlib.util.spec_from_loader("cq", loader)
+        cq = importlib.util.module_from_spec(spec)
+        loader.exec_module(cq)
+        d = os.path.join(os.sep + "home", "u", "claude-qwen")
+        self.assertEqual(cq.path_with("", d), d)
+        self.assertEqual(cq.path_with("a;b;", d), "a;b;" + d)
+        self.assertIsNone(cq.path_with("a;" + d + os.sep, d))
+
+
 class ClaudeQwenTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
